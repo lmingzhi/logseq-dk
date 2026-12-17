@@ -294,7 +294,13 @@ func (s *server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleStat(w http.ResponseWriter, r *http.Request) {
 	rel := r.URL.Query().Get("path")
-	target, err := s.resolvePath(rel, false)
+	var target string
+	var err error
+	if rel == "graph" || rel == s.graphName || rel == "" {
+		target = s.graphRoot
+	} else {
+		target, err = s.resolvePath(rel, false)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -317,12 +323,14 @@ func (s *server) handleStat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleReaddir(w http.ResponseWriter, r *http.Request) {
-	target, err := s.resolvePath(r.URL.Query().Get("dir"), false)
-	if err != nil {
-		// allow root dir query
-		if r.URL.Query().Get("dir") == s.graphName || r.URL.Query().Get("dir") == "" {
-			target = s.graphRoot
-		} else {
+	dir := r.URL.Query().Get("dir")
+	var target string
+	var err error
+	if dir == "" || dir == "graph" || dir == s.graphName {
+		target = s.graphRoot
+	} else {
+		target, err = s.resolvePath(dir, false)
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
