@@ -54,7 +54,9 @@ var deniedNames = map[string]bool{
 func (s *server) resolvePath(rel string, allowSensitive bool) (string, error) {
 	rel = strings.TrimSpace(rel)
 	rel = strings.ReplaceAll(rel, "\\", "/")
-	rel = strings.TrimLeft(rel, "/")
+	if strings.HasPrefix(rel, "/") {
+		return "", errors.New("absolute path is not allowed")
+	}
 	// accept paths that accidentally carry the graph dir prefix
 	if strings.HasPrefix(rel, s.graphName+"/") {
 		rel = strings.TrimPrefix(rel, s.graphName+"/")
@@ -69,10 +71,9 @@ func (s *server) resolvePath(rel string, allowSensitive bool) (string, error) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", errors.New("path escapes graph root")
 	}
-	if !allowSensitive {
-		if err := checkDenied(clean); err != nil {
-			return "", err
-		}
+	_ = allowSensitive
+	if err := checkDenied(clean); err != nil {
+		return "", err
 	}
 	target := filepath.Join(s.graphRoot, filepath.FromSlash(clean))
 	relToRoot, err := filepath.Rel(s.graphRoot, target)
@@ -594,18 +595,35 @@ func (s *server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clean := path.Clean("/" + r.URL.Path)
+	isIndex := clean == "/" || clean == "/index.html"
 	if clean == "/" {
 		clean = "/index.html"
 	}
 	fp := filepath.Join(s.staticDir, filepath.FromSlash(strings.TrimLeft(clean, "/")))
-	if st, err := os.Stat(fp); err != nil || st.IsDir() {
+	if isIndex {
+		fp = filepath.Join(s.staticDir, "index.html")
+	} else if st, err := os.Stat(fp); err != nil || st.IsDir() {
 		if path.Ext(clean) != "" && path.Ext(clean) != ".html" {
 			http.NotFound(w, r)
 			return
 		}
 		fp = filepath.Join(s.staticDir, "index.html")
 	}
-	http.ServeFile(w, r, fp)
+	f, err := os.Open(fp)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if ct := mime.TypeByExtension(filepath.Ext(fp)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	http.ServeContent(w, r, filepath.Base(fp), st.ModTime(), f)
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

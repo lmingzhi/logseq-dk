@@ -267,19 +267,7 @@
 
 (defn ask-permission
   [_repo]
-  (when false
-    (fn [close-fn]
-      [:div
-      ;; TODO: fn translation with args
-       [:p
-        "Grant native filesystem permission for directory: "
-        [:b (config/get-local-dir repo)]]
-       (ui/button
-        (t :settings-permission/start-granting)
-        :class "ui__modal-enter"
-        :on-click (fn []
-                    (nfs/check-directory-permission! repo)
-                    (close-fn)))])))
+  nil)
 
 (defmethod handle :modal/nfs-ask-permission []
   (when-let [repo (get-local-repo)]

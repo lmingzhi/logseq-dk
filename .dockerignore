@@ -1,0 +1,7 @@
+node_modules
+.git
+static
+shadow-cljs
+.cpcache
+.lsp
+remote-fs/server/logseq-bridge
