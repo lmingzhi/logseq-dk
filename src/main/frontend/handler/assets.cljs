@@ -57,29 +57,32 @@
                         (string/replace rpath #"^[.\/\\]+" ""))]
     (if config/publishing?
       (str "./" rpath)
-      (let [ret (let [rpath          (if-not (string/starts-with? rpath gp-config/local-assets-dir)
-                                       (path/path-join gp-config/local-assets-dir rpath)
-                                       rpath)
-                      encoded-chars? (boolean (re-find #"(?i)%[0-9a-f]{2}" rpath))
-                      rpath          (if encoded-chars? (js/decodeURI rpath) rpath)
-                      graph-root     (config/get-repo-dir repo)
-                      has-schema?    (string/starts-with? graph-root "file:")]
-
-                  (if-let [[rpath' alias]
-                           (and (alias-enabled?)
-                                (let [rpath' (string/replace rpath (re-pattern (str "^" gp-config/local-assets-dir "[\\/\\\\]+")) "")]
-                                  (and
-                                   (string/starts-with? rpath' "@")
-                                   (some->> (and (seq (get-alias-dirs))
-                                                 (second (get-alias-by-name (second (re-find #"^@([^\/]+)" rpath')))))
-                                            (vector rpath')))))]
-
-                    (str "assets://" (string/replace rpath' (str "@" (:name alias)) (:dir alias)))
-
-                    (if has-schema?
-                      (path/path-join graph-root rpath)
-                      (path/prepend-protocol "file:" (path/path-join graph-root rpath)))))]
-        (convert-platform-protocol ret)))))
+      (let [rpath (if-not (string/starts-with? rpath gp-config/local-assets-dir)
+                    (path/path-join gp-config/local-assets-dir rpath)
+                    rpath)
+            rpath (if (boolean (re-find #"(?i)%[0-9a-f]{2}" rpath))
+                    (js/decodeURI rpath)
+                    rpath)]
+        (if (and (not (util/electron?)) (not (mobile-util/native-platform?)))
+          (str "/files/"
+               (->> (string/split rpath #"/")
+                    (map js/encodeURIComponent)
+                    (string/join "/")))
+          (let [ret (let [graph-root     (config/get-repo-dir repo)
+                          has-schema?    (string/starts-with? graph-root "file:")]
+                      (if-let [[rpath' alias]
+                               (and (alias-enabled?)
+                                    (let [rpath' (string/replace rpath (re-pattern (str "^" gp-config/local-assets-dir "[\\/\\\\]+")) "")]
+                                      (and
+                                       (string/starts-with? rpath' "@")
+                                       (some->> (and (seq (get-alias-dirs))
+                                                     (second (get-alias-by-name (second (re-find #"^@([^\/]+)" rpath')))))
+                                                (vector rpath')))))]
+                        (str "assets://" (string/replace rpath' (str "@" (:name alias)) (:dir alias)))
+                        (if has-schema?
+                          (path/path-join graph-root rpath)
+                          (path/prepend-protocol "file:" (path/path-join graph-root rpath)))))]
+            (convert-platform-protocol ret)))))))
 
 (defn normalize-asset-resource-url
   "try to convert resource file to url asset link"

@@ -52,26 +52,16 @@
   (utils/verifyPermission handle read-write?))
 
 (defn verify-permission
-  [repo read-write?]
-  (let [repo (or repo (state/get-current-repo))
-        repo-dir (config/get-repo-dir repo)
-        handle-path (str "handle/" repo-dir)
-        handle (get-nfs-file-handle handle-path)]
-    (p/then
-     (utils/verifyPermission handle read-write?)
-     (fn []
-       (state/set-state! [:nfs/user-granted? repo] true)
-       true))))
+  [repo _read-write?]
+  (let [repo (or repo (state/get-current-repo))]
+    (state/set-state! [:nfs/user-granted? repo] true)
+    (p/resolved true)))
 
 (defn check-directory-permission!
   [repo]
   (when (config/local-db? repo)
-    (p/let [repo-dir (config/get-repo-dir repo)
-            handle-path (str "handle/" repo-dir)
-            handle (idb/get-item handle-path)]
-      (when handle
-        (add-nfs-file-handle! handle-path handle)
-        (verify-permission repo true)))))
+    (state/set-state! [:nfs/user-granted? repo] true))
+  (p/resolved true))
 
 (defn- contents-matched?
   [disk-content db-content]
@@ -97,11 +87,9 @@
                                     100000))))))
 
 (defn await-get-nfs-file-handle
-  "for accessing File handle outside, ensuring user granted."
-  [repo handle-path]
-  (p/do!
-   (await-permission-granted repo)
-   (get-nfs-file-handle handle-path)))
+  "Remote HTTP FS has no browser file handles; asset URLs are served by server."
+  [_repo _handle-path]
+  (p/resolved nil))
 
 (defn- readdir-and-reload-all-handles
   "Return list of filenames"

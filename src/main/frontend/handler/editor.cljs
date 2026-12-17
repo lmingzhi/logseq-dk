@@ -1478,6 +1478,15 @@
         (mobile-util/native-platform?)
         (mobile-util/convert-file-src full-path)
 
+        (not (util/electron?))
+        (p/resolved (str "/files/"
+                         (->> (string/split (path/relative-path
+                                             repo-dir
+                                             (path/path-normalize full-path))
+                                            #"/")
+                              (map js/encodeURIComponent)
+                              (string/join "/"))))
+
         :else ;; nfs
         (let [handle-path (str "handle/" full-path)
               cached-url  (get @*assets-url-cache (keyword handle-path))]

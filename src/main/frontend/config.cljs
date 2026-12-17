@@ -468,13 +468,17 @@
                         (if (util/electron?) "assets://" "file://"))
           ;; BUG: use "assets" as fake current directory
           assets-link-fn (fn [_]
-                           (let [graph-root (get-repo-dir (state/get-current-repo))
-                                 protocol (if (string/starts-with? graph-root "file:") "" protocol)
-                                 full-path (path/path-join protocol graph-root "assets")]
-                             (str (cond-> full-path
-                                          (mobile-util/native-platform?)
-                                          (mobile-util/convert-file-src))
-                                  "/")))]
+                           (if (and (not (util/electron?))
+                                    (not (mobile-util/native-platform?))
+                                    (not publishing?))
+                             "/files/assets/"
+                             (let [graph-root (get-repo-dir (state/get-current-repo))
+                                   protocol (if (string/starts-with? graph-root "file:") "" protocol)
+                                   full-path (path/path-join protocol graph-root "assets")]
+                               (str (cond-> full-path
+                                            (mobile-util/native-platform?)
+                                            (mobile-util/convert-file-src))
+                                    "/"))))]
       (string/replace source #"\.\./assets/" assets-link-fn))))
 
 (defn get-current-repo-assets-root

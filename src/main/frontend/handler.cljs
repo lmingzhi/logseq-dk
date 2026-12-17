@@ -26,6 +26,7 @@
             [frontend.handler.page :as page-handler]
             [frontend.handler.plugin-config :as plugin-config-handler]
             [frontend.handler.repo :as repo-handler]
+            [frontend.handler.web.nfs :as web-nfs]
             [frontend.handler.repo-config :as repo-config-handler]
             [frontend.handler.ui :as ui-handler]
             [frontend.handler.user :as user-handler]
@@ -159,7 +160,21 @@
      2000)))
 
 ;; FIXME: Another get-repos implementation at src\main\frontend\handler\repo.cljs
+(defn- remote-web-graph?
+  "Remote HTTP FS mode is used by the non-Electron, non-mobile web deployment."
+  []
+  (and (not (util/electron?))
+       (not (mobile-util/native-platform?))))
+
+(declare get-repos-original)
+
 (defn- get-repos
+  []
+  (if (remote-web-graph?)
+    (p/resolved [{:url "logseq_local_graph" :nfs? true}])
+    (get-repos-original)))
+
+(defn- get-repos-original
   []
   (p/let [nfs-dbs (db-persist/get-all-graphs)]
     ;; TODO: Better IndexDB migration handling
@@ -226,9 +241,18 @@
    (when (mobile-util/native-platform?)
      (mobile/mobile-preinit))
    (-> (p/let [repos (get-repos)
+               _ (when (remote-web-graph?)
+                   (state/set-current-repo! "logseq_local_graph")
+                   (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true))
                _ (state/set-repos! repos)
                _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
-               _ (restore-and-setup! repos)]
+               _ (restore-and-setup! repos)
+               _ (when (and (remote-web-graph?)
+                            (empty? (db/get-files "logseq_local_graph"))
+                            (not (state/unlinked-dir? "graph")))
+                   (web-nfs/ls-dir-files-with-path!
+                    "graph"
+                    {:ok-handler (fn [] (shortcut/refresh!))}))]
          (when (mobile-util/native-platform?)
            (state/restore-mobile-theme!)))
        (p/catch (fn [e]

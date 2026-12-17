@@ -1,0 +1,699 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const maxBodyBytes = 32 << 20
+
+type server struct {
+	staticDir  string
+	graphRoot  string
+	graphName  string
+	allowWrite bool
+}
+
+type fileEntry struct {
+	Path    string `json:"path"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Size    int64  `json:"size"`
+	Mtime   int64  `json:"mtime"`
+	Type    string `json:"type"`
+}
+
+var allowedExt = map[string]bool{
+	".md":         true,
+	".markdown":   true,
+	".org":        true,
+	".excalidraw": true,
+	".edn":        true,
+	".css":        true,
+}
+
+var deniedNames = map[string]bool{
+	".claude":           true,
+	"1Password.opvault": true,
+	".note_index.sqlite": true,
+	".DS_Store":         true,
+}
+
+func (s *server) resolvePath(rel string, allowSensitive bool) (string, error) {
+	rel = strings.TrimSpace(rel)
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	rel = strings.TrimLeft(rel, "/")
+	// accept paths that accidentally carry the graph dir prefix
+	if strings.HasPrefix(rel, s.graphName+"/") {
+		rel = strings.TrimPrefix(rel, s.graphName+"/")
+	}
+	if rel == "" || rel == "." {
+		return "", errors.New("empty path")
+	}
+	if strings.ContainsRune(rel, 0) {
+		return "", errors.New("invalid path")
+	}
+	clean := path.Clean(rel)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", errors.New("path escapes graph root")
+	}
+	if !allowSensitive {
+		if err := checkDenied(clean); err != nil {
+			return "", err
+		}
+	}
+	target := filepath.Join(s.graphRoot, filepath.FromSlash(clean))
+	relToRoot, err := filepath.Rel(s.graphRoot, target)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(os.PathSeparator)) {
+		return "", errors.New("path escapes graph root")
+	}
+	// Symlink check: evaluate existing target or existing parent
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		if !withinRoot(s.graphRoot, resolved) {
+			return "", errors.New("symlink escapes graph root")
+		}
+	} else if os.IsNotExist(err) {
+		parent := filepath.Dir(target)
+		for {
+			if resolved, err2 := filepath.EvalSymlinks(parent); err2 == nil {
+				if !withinRoot(s.graphRoot, resolved) {
+					return "", errors.New("symlink escapes graph root")
+				}
+				break
+			}
+			next := filepath.Dir(parent)
+			if next == parent {
+				break
+			}
+			parent = next
+		}
+	}
+	return target, nil
+}
+
+func withinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func checkDenied(rel string) error {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, part := range parts {
+		if deniedNames[part] {
+			return errors.New("path is not allowed")
+		}
+		if strings.HasPrefix(part, ".") && part != "." && part != ".." {
+			// hidden paths, including .git/.claude/.recycle and logseq/.recycle
+			return errors.New("hidden path is not allowed")
+		}
+		if part == "bak" && i > 0 && parts[i-1] == "logseq" {
+			return errors.New("logseq backup path is not allowed")
+		}
+		if part == "version-files" && i > 0 && parts[i-1] == "logseq" {
+			return errors.New("logseq version files are not allowed")
+		}
+	}
+	return nil
+}
+
+func skipDir(rel string, name string) bool {
+	if name == "assets" || name == "node_modules" {
+		// assets are served on demand via /files, not in the initial listing
+		return true
+	}
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	if deniedNames[name] {
+		return true
+	}
+	slash := filepath.ToSlash(rel)
+	if slash == "logseq/bak" || slash == "logseq/version-files" || slash == "logseq/.recycle" {
+		return true
+	}
+	return false
+}
+
+func (s *server) walkFiles() ([]fileEntry, error) {
+	entries := make([]fileEntry, 0, 4096)
+	err := filepath.WalkDir(s.graphRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, relErr := filepath.Rel(s.graphRoot, p)
+		if relErr != nil || rel == "." {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if skipDir(rel, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if err := checkDenied(rel); err != nil {
+			return nil
+		}
+		if !allowedExt[strings.ToLower(filepath.Ext(d.Name()))] {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		entries = append(entries, fileEntry{
+			Path:    rel,
+			Name:    d.Name(),
+			Content: string(data),
+			Size:    info.Size(),
+			Mtime:   info.ModTime().UnixMilli(),
+			Type:    "file",
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	return entries, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func (s *server) requireWrite(w http.ResponseWriter) bool {
+	if !s.allowWrite {
+		writeErr(w, http.StatusForbidden, "read-only mode: writes are disabled")
+		return false
+	}
+	return true
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxBodyBytes {
+		return errors.New("request body too large")
+	}
+	return json.Unmarshal(body, dst)
+}
+
+func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"graph":       s.graphName,
+		"allow_write": s.allowWrite,
+	})
+}
+
+func (s *server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	resp := map[string]any{
+		"graph":       s.graphName,
+		"allow_write": s.allowWrite,
+		"graph_rev":   "",
+		"src_rev":     "",
+	}
+	if data, err := os.ReadFile(filepath.Join(s.graphRoot, "REVISION")); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			parts := strings.SplitN(strings.TrimSpace(line), "=", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			switch parts[0] {
+			case "graph_rev":
+				resp["graph_rev"] = parts[1]
+			case "src_rev":
+				resp["src_rev"] = parts[1]
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) handleOpenDir(w http.ResponseWriter, r *http.Request) {
+	entries, err := s.walkFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list graph")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":  s.graphName,
+		"files": entries,
+	})
+}
+
+func (s *server) handleReadFile(w http.ResponseWriter, r *http.Request) {
+	target, err := s.resolvePath(r.URL.Query().Get("path"), false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "read failed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *server) handleStat(w http.ResponseWriter, r *http.Request) {
+	rel := r.URL.Query().Get("path")
+	target, err := s.resolvePath(rel, false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	typ := "file"
+	if info.IsDir() {
+		typ = "directory"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":  strings.TrimLeft(filepath.ToSlash(rel), "/"),
+		"type":  typ,
+		"size":  info.Size(),
+		"mtime": info.ModTime().UnixMilli(),
+	})
+}
+
+func (s *server) handleReaddir(w http.ResponseWriter, r *http.Request) {
+	target, err := s.resolvePath(r.URL.Query().Get("dir"), false)
+	if err != nil {
+		// allow root dir query
+		if r.URL.Query().Get("dir") == s.graphName || r.URL.Query().Get("dir") == "" {
+			target = s.graphRoot
+		} else {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() {
+		writeErr(w, http.StatusNotFound, "directory not found")
+		return
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "readdir failed")
+		return
+	}
+	paths := make([]string, 0, len(entries))
+	for _, e := range entries {
+		paths = append(paths, e.Name())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
+}
+
+func (s *server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
+	if l := s.logWriteGuard(w, r); !l {
+		return
+	}
+	var req struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	target, err := s.resolvePath(req.Path, true)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.atomicWrite(target, []byte(req.Content)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "write failed")
+		return
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "stat failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"path":  strings.TrimLeft(filepath.ToSlash(req.Path), "/"),
+		"mtime": info.ModTime().UnixMilli(),
+		"size":  info.Size(),
+	})
+}
+
+// logWriteGuard checks allow-write flag; returns false when request was rejected.
+func (s *server) logWriteGuard(w http.ResponseWriter, r *http.Request) bool {
+	if !s.requireWrite(w) {
+		return false
+	}
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return false
+	}
+	return true
+}
+
+func (s *server) atomicWrite(target string, data []byte) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".ls-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		cleanup()
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func (s *server) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	if !s.logWriteGuard(w, r) {
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	target, err := s.resolvePath(req.Path, true)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, "mkdir failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *server) handleUnlink(w http.ResponseWriter, r *http.Request) {
+	if !s.logWriteGuard(w, r) {
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	target, err := s.resolvePath(req.Path, true)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if info.IsDir() {
+		writeErr(w, http.StatusBadRequest, "cannot unlink a directory")
+		return
+	}
+	rel, err := filepath.Rel(s.graphRoot, target)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	recycleDir := filepath.Join(s.graphRoot, "logseq", ".recycle")
+	if err := os.MkdirAll(recycleDir, 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, "recycle dir failed")
+		return
+	}
+	flattened := strings.ReplaceAll(filepath.ToSlash(rel), "/", "_")
+	dest := filepath.Join(recycleDir, flattened)
+	data, err := os.ReadFile(target)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "read failed")
+		return
+	}
+	if err := s.atomicWrite(dest, data); err != nil {
+		writeErr(w, http.StatusInternalServerError, "recycle write failed")
+		return
+	}
+	if err := os.Remove(target); err != nil {
+		writeErr(w, http.StatusInternalServerError, "unlink failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recycled": flattened})
+}
+
+func (s *server) handleRenameCopy(w http.ResponseWriter, r *http.Request, isCopy bool) {
+	if !s.logWriteGuard(w, r) {
+		return
+	}
+	var req struct {
+		OldPath string `json:"oldPath"`
+		NewPath string `json:"newPath"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	oldTarget, err := s.resolvePath(req.OldPath, true)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	newTarget, err := s.resolvePath(req.NewPath, true)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isCopy {
+		data, err := os.ReadFile(oldTarget)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "source not found")
+			return
+		}
+		if err := s.atomicWrite(newTarget, data); err != nil {
+			writeErr(w, http.StatusInternalServerError, "copy failed")
+			return
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(newTarget), 0o755); err != nil {
+			writeErr(w, http.StatusInternalServerError, "mkdir failed")
+			return
+		}
+		if err := os.Rename(oldTarget, newTarget); err != nil {
+			writeErr(w, http.StatusInternalServerError, "rename failed")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *server) handleFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/files/")
+	target, err := s.resolvePath(rel, false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := os.Stat(target)
+	if err != nil || info.IsDir() {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(target))
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	etag := fmt.Sprintf(`"%x-%x"`, info.Size(), info.ModTime().UnixNano())
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "open failed")
+		return
+	}
+	defer f.Close()
+	http.ServeContent(w, r, filepath.Base(target), info.ModTime(), f)
+}
+
+func (s *server) serveStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	clean := path.Clean("/" + r.URL.Path)
+	if clean == "/" {
+		clean = "/index.html"
+	}
+	fp := filepath.Join(s.staticDir, filepath.FromSlash(strings.TrimLeft(clean, "/")))
+	if st, err := os.Stat(fp); err != nil || st.IsDir() {
+		if path.Ext(clean) != "" && path.Ext(clean) != ".html" {
+			http.NotFound(w, r)
+			return
+		}
+		fp = filepath.Join(s.staticDir, "index.html")
+	}
+	http.ServeFile(w, r, fp)
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/api/health":
+		s.handleHealth(w, r)
+	case r.URL.Path == "/api/version":
+		s.handleVersion(w, r)
+	case r.URL.Path == "/api/fs/open-dir":
+		s.handleOpenDir(w, r)
+	case r.URL.Path == "/api/fs/read-file":
+		s.handleReadFile(w, r)
+	case r.URL.Path == "/api/fs/stat":
+		s.handleStat(w, r)
+	case r.URL.Path == "/api/fs/readdir":
+		s.handleReaddir(w, r)
+	case r.URL.Path == "/api/fs/write-file":
+		s.handleWriteFile(w, r)
+	case r.URL.Path == "/api/fs/mkdir":
+		s.handleMkdir(w, r)
+	case r.URL.Path == "/api/fs/unlink":
+		s.handleUnlink(w, r)
+	case r.URL.Path == "/api/fs/rename":
+		s.handleRenameCopy(w, r, false)
+	case r.URL.Path == "/api/fs/copy":
+		s.handleRenameCopy(w, r, true)
+	case strings.HasPrefix(r.URL.Path, "/api/"):
+		writeErr(w, http.StatusNotFound, "unknown api")
+	case strings.HasPrefix(r.URL.Path, "/files/"):
+		s.handleFiles(w, r)
+	default:
+		s.serveStatic(w, r)
+	}
+}
+
+func healthCheck(url string) int {
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "health check failed:", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, "health check status:", resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	var (
+		listen      = flag.String("listen", "0.0.0.0:3001", "listen address")
+		staticDir   = flag.String("static", "/app/static", "static files directory")
+		graphDir    = flag.String("graph", "/graphroot/00-main", "graph data directory")
+		allowWrite  = flag.Bool("allow-write", false, "allow write endpoints")
+		healthURL   = flag.String("health-check", "", "perform HTTP health check against URL and exit")
+	)
+	flag.Parse()
+
+	if *healthURL != "" {
+		os.Exit(healthCheck(*healthURL))
+	}
+
+	absGraph, err := filepath.Abs(*graphDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid graph dir:", err)
+		os.Exit(2)
+	}
+	if st, err := os.Stat(absGraph); err != nil || !st.IsDir() {
+		fmt.Fprintln(os.Stderr, "graph dir not readable:", absGraph)
+		os.Exit(2)
+	}
+	absStatic, err := filepath.Abs(*staticDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid static dir:", err)
+		os.Exit(2)
+	}
+	s := &server{
+		staticDir:  absStatic,
+		graphRoot:  absGraph,
+		graphName:  filepath.Base(absGraph),
+		allowWrite: *allowWrite,
+	}
+	fmt.Fprintf(os.Stderr, "logseq-bridge listen=%s static=%s graph=%s allow_write=%v\n",
+		*listen, s.staticDir, s.graphRoot, s.allowWrite)
+	if err := http.ListenAndServe(*listen, s); err != nil {
+		fmt.Fprintln(os.Stderr, "server error:", err)
+		os.Exit(1)
+	}
+}

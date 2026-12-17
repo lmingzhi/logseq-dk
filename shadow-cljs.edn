@@ -29,7 +29,7 @@
 
         :output-dir "./static/js"
         :asset-path "/static/js"
-        :release {:asset-path "https://asset.logseq.com/static/js"}
+        :release {:asset-path "/js"}
         :compiler-options {:infer-externs :auto
                            :output-feature-set :es-next-in
                            :source-map true
@@ -37,7 +37,6 @@
                                      "externs.js"]
                            :warnings {:fn-deprecated false
                                       :redef false}}
-        :build-hooks [(shadow.hooks/git-revision-hook "--long --always --dirty")]
         :closure-defines {goog.debug.LOGGING_ENABLED true
                           frontend.modules.instrumentation.sentry/SENTRY-DSN #shadow/env "LOGSEQ_SENTRY_DSN"
                           frontend.modules.instrumentation.posthog/POSTHOG-TOKEN #shadow/env "LOGSEQ_POSTHOG_TOKEN"

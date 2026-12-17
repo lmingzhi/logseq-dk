@@ -4,6 +4,7 @@
   (:require [cljs-bean.core :as bean]
             [frontend.config :as config]
             [frontend.fs.nfs :as nfs]
+            [frontend.fs.http :as http]
             [frontend.fs.node :as node]
             [frontend.fs.capacitor-fs :as capacitor-fs]
             [frontend.fs.memory-fs :as memory-fs]
@@ -19,6 +20,7 @@
             [electron.ipc :as ipc]))
 
 (defonce nfs-backend (nfs/->Nfs))
+(defonce http-backend (http/->HttpFs))
 (defonce memory-backend (memory-fs/->MemoryFs))
 (defonce node-backend (node/->Node))
 (defonce mobile-backend (capacitor-fs/->Capacitorfs))
@@ -34,7 +36,7 @@
     mobile-backend
 
     :else
-    nfs-backend))
+    http-backend))
 
 (defn get-fs
   [dir]
@@ -55,7 +57,7 @@
       mobile-backend
 
       :else
-      nfs-backend)))
+      http-backend)))
 
 (defn mkdir!
   [dir]

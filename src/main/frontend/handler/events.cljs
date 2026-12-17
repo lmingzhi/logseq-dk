@@ -266,10 +266,8 @@
       repo)))
 
 (defn ask-permission
-  [repo]
-  (when
-   (and (not (util/electron?))
-        (not (mobile-util/native-platform?)))
+  [_repo]
+  (when false
     (fn [close-fn]
       [:div
       ;; TODO: fn translation with args
