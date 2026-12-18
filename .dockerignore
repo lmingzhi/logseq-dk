@@ -1,7 +1,13 @@
+**/node_modules
 node_modules
+**/.git
 .git
 static
+**/static
 shadow-cljs
+.shadow-cljs
+**/.shadow-cljs
 .cpcache
 .lsp
+.tools
 remote-fs/server/logseq-bridge

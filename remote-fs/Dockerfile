@@ -13,8 +13,8 @@ ENV http_proxy=${HTTP_PROXY} https_proxy=${HTTPS_PROXY} no_proxy=${NO_PROXY} \
 
 COPY --from=node-tools /usr/local/bin/ /usr/local/bin/
 COPY --from=node-tools /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=node-tools /opt/yarn-v1.22.22 /opt/yarn-v1.22.22
 
-RUN npm install -g yarn@1.22.22 --no-audit --no-fund
 
 WORKDIR /data
 
