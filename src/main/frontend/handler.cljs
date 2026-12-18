@@ -115,8 +115,10 @@
 
            (page-handler/init-commands!)
 
-           (watch-for-date!)
-           (file-handler/watch-for-current-graph-dir!)
+           (when-not (remote-readonly-fast?)
+             (watch-for-date!))
+           (when-not (remote-readonly-fast?)
+             (file-handler/watch-for-current-graph-dir!))
            (state/pub-event! [:graph/restored (state/get-current-repo)])))
         (p/catch (fn [error]
                    (log/error :exception error))))))
@@ -165,6 +167,12 @@
   []
   (and (not (util/electron?))
        (not (mobile-util/native-platform?))))
+
+(defn- remote-readonly-fast?
+  []
+  (and (remote-web-graph?)
+       (exists? js/window)
+       (true? (.-__logseqRemoteIndexFast js/window))))
 
 (declare get-repos-original)
 
@@ -335,18 +343,27 @@
                  _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
                  _ (when (remote-web-graph?)
                      (p/let [status (fetch-remote-json "/api/index/status")
-                             local-db? (idb/has-item? remote-index-idb-key)]
-                       (let [marker (read-index-marker)]
-                         (when (and (:available status)
-                                    (:graph_rev status)
-                                    (:app_build status)
-                                    (or (not (marker-matches? marker (:graph_rev status) (:app_build status)))
-                                        (not local-db?)))
-                           (-> (hydrate-index-snapshot! status)
-                               (p/then (fn [_]
-                                         (js/console.log "Hydrated index snapshot" (:graph_rev status))))
-                               (p/catch (fn [e]
-                                          (js/console.warn "Index snapshot hydrate failed, will fall back:" e))))))))
+                             local-db? (idb/has-item? remote-index-idb-key)
+                             marker (read-index-marker)
+                             usable? (and (:available status)
+                                          (:graph_rev status)
+                                          (:app_build status))
+                             need-hydrate? (and usable?
+                                                (or (not (marker-matches? marker (:graph_rev status) (:app_build status)))
+                                                    (not local-db?)))
+                             hydrated? (when need-hydrate?
+                                         (-> (hydrate-index-snapshot! status)
+                                             (p/then (fn [_]
+                                                       (js/console.log "Hydrated index snapshot" (:graph_rev status))
+                                                       true))
+                                             (p/catch (fn [e]
+                                                        (js/console.warn "Index snapshot hydrate failed, will fall back:" e)
+                                                        false))))
+                             fast? (and usable?
+                                        (or hydrated?
+                                            (and local-db?
+                                                 (marker-matches? marker (:graph_rev status) (:app_build status)))))]
+                       (set! (.-__logseqRemoteIndexFast js/window) (boolean fast?))))
                  _ (-> (restore-and-setup! repos)
                        (p/catch (fn [e]
                                   (js/console.error "Restore graph failed:" e)

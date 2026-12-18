@@ -128,13 +128,21 @@
       (route-handler/redirect! {:to :user-login})
       (login/open-login-modal!))))
 
+(defn- remote-readonly-fast?
+  []
+  (and (not (util/electron?))
+       (not (mobile-util/native-platform?))
+       (exists? js/window)
+       (true? (.-__logseqRemoteIndexFast js/window))))
+
 (defmethod handle :graph/added [[_ repo {:keys [empty-graph?]}]]
   (db/set-key-value repo :ast/version db-schema/ast-version)
   (if (and (exists? js/window)
            (string/includes? (str (.-search js/location)) "index_export=1"))
     (set! (.-__logseqIndexReady js/window) true)
     (do
-      (search-handler/rebuild-indices!)
+      (when-not (remote-readonly-fast?)
+        (search-handler/rebuild-indices!))
       (when (and (not (util/electron?))
                  (not (mobile-util/native-platform?))
                  (not config/publishing?))
@@ -152,9 +160,10 @@
     (if empty-graph?
       (route-handler/redirect! {:to :import :query-params {:from "picker"}})
       (route-handler/redirect-to-home!)))
-  (when-let [dir-name (config/get-repo-dir repo)]
-    (fs/watch-dir! dir-name))
-  (file-sync-restart!))
+  (when-not (remote-readonly-fast?)
+    (when-let [dir-name (config/get-repo-dir repo)]
+      (fs/watch-dir! dir-name))
+    (file-sync-restart!)))
 
 (defmethod handle :graph/unlinked [repo current-repo]
   (when (= (:url repo) current-repo)
@@ -388,18 +397,24 @@
 ;; FIXME: config may not be loaded when the graph is ready.
 (defmethod handle :graph/ready
   [[_ repo]]
-  (when (config/local-db? repo)
-    (p/let [dir               (config/get-repo-dir repo)
-            dir-exists?       (fs/dir-exists? dir)]
-      (when (and (not dir-exists?)
-                 (not util/nfs?))
-        (state/pub-event! [:graph/dir-gone dir]))))
-  (p/let [loaded-homepage-files (fs-watcher/preload-graph-homepage-files!)
-          ;; re-render-root is async and delegated to rum, so we need to wait for main ui to refresh
-          _ (js/setTimeout #(mobile/mobile-postinit) 1000)
-          ;; FIXME: an ugly implementation for redirecting to page on new window is restored
-          _ (repo-handler/graph-ready! repo)
-          _ (fs-watcher/load-graph-files! repo loaded-homepage-files)]))
+  (if (remote-readonly-fast?)
+    (p/let [_ (js/setTimeout #(mobile/mobile-postinit) 1000)
+            _ (repo-handler/graph-ready! repo)
+            _ (ui-handler/re-render-root!)]
+      nil)
+    (do
+      (when (config/local-db? repo)
+        (p/let [dir               (config/get-repo-dir repo)
+                dir-exists?       (fs/dir-exists? dir)]
+          (when (and (not dir-exists?)
+                     (not util/nfs?))
+            (state/pub-event! [:graph/dir-gone dir]))))
+      (p/let [loaded-homepage-files (fs-watcher/preload-graph-homepage-files!)
+              ;; re-render-root is async and delegated to rum, so we need to wait for main ui to refresh
+              _ (js/setTimeout #(mobile/mobile-postinit) 1000)
+              ;; FIXME: an ugly implementation for redirecting to page on new window is restored
+              _ (repo-handler/graph-ready! repo)
+              _ (fs-watcher/load-graph-files! repo loaded-homepage-files)]))))
 
 (defmethod handle :notification/show [[_ {:keys [content status clear?]}]]
   (notification/show! content status clear?))
