@@ -12,6 +12,7 @@ async function main() {
   const browser = await puppeteer.launch({
     executablePath: chromePath,
     headless: true,
+    protocolTimeout: exportTimeoutMs,
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
@@ -30,14 +31,33 @@ async function main() {
     console.log(`[indexer] navigate ${targetUrl}`);
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: exportTimeoutMs });
 
-    await page.waitForFunction(
-      () => typeof window.__logseqExportIndex === 'function',
-      { timeout: exportTimeoutMs, polling: 1000 }
-    );
-    await page.waitForFunction(
-      () => window.__logseqIndexReady === true,
-      { timeout: exportTimeoutMs, polling: 1000 }
-    );
+    const waitStart = Date.now();
+    let lastLog = 0;
+    let ready = false;
+    while (Date.now() - waitStart < exportTimeoutMs) {
+      const st = await page.evaluate(() => {
+        const body = document.body ? document.body.innerText : '';
+        return {
+          hook: typeof window.__logseqExportIndex === 'function',
+          ready: window.__logseqIndexReady === true,
+          parsing: body.includes('正在解析文件'),
+          textLen: body.length,
+          head: body.slice(0, 80).replace(/\n/g, ' | '),
+        };
+      }).catch((err) => ({ error: String(err) }));
+      if (Date.now() - lastLog > 20000) {
+        console.log(`[indexer] wait ${Math.round((Date.now() - waitStart) / 1000)}s ${JSON.stringify(st).slice(0, 220)}`);
+        lastLog = Date.now();
+      }
+      if (st.hook && st.ready) {
+        ready = true;
+        break;
+      }
+      await sleep(2000);
+    }
+    if (!ready) {
+      throw new Error(`index export not ready within ${exportTimeoutMs}ms`);
+    }
     await sleep(1500);
 
     const totalChars = await page.evaluate(() => {

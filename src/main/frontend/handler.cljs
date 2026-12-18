@@ -317,51 +317,60 @@
                (db/db->string db)))))
    (when (mobile-util/native-platform?)
      (mobile/mobile-preinit))
-   (-> (p/let [repos (get-repos)
-               _ (when (remote-web-graph?)
-                   (state/set-current-repo! "logseq_local_graph")
-                   (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true))
-               _ (state/set-repos! repos)
-               _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
-               _ (when (and (remote-web-graph?)
-                            (not (remote-index-export-mode?)))
-                   (p/let [status (fetch-remote-json "/api/index/status")
-                           local-db? (idb/has-item? remote-index-idb-key)]
-                     (let [marker (read-index-marker)]
-                       (when (and (:available status)
-                                  (:graph_rev status)
-                                  (:app_build status)
-                                  (or (not (marker-matches? marker (:graph_rev status) (:app_build status)))
-                                      (not local-db?)))
-                         (-> (hydrate-index-snapshot! status)
-                             (p/then (fn [_]
-                                       (js/console.log "Hydrated index snapshot" (:graph_rev status))))
-                             (p/catch (fn [e]
-                                        (js/console.warn "Index snapshot hydrate failed, will fall back:" e))))))))
-               _ (-> (restore-and-setup! repos)
-                     (p/catch (fn [e]
-                                (js/console.error "Restore graph failed:" e)
-                                (state/set-db-restoring! false))))
-               _ (when (remote-web-graph?)
-                   (p/let [version (fetch-remote-json "/api/version")
-                           remote-rev (:graph_rev version)
-                           app-build (:app_build version)
-                           marker (read-index-marker)
-                           db-ok? (and (seq (db/get-files "logseq_local_graph"))
-                                       (not (string/blank? (or (db/get-file "logseq_local_graph" "logseq/config.edn") ""))))
-                           stale? (and remote-rev
-                                       (not (marker-matches? marker remote-rev app-build)))]
-                     (when (and (or (not db-ok?) stale? (remote-index-export-mode?))
-                                (not (state/unlinked-dir? "graph")))
-                       (web-nfs/ls-dir-files-with-path!
-                        "graph"
-                        {:ok-handler (fn [] (shortcut/refresh!))}))))]
-         (when (mobile-util/native-platform?)
-           (state/restore-mobile-theme!)))
-       (p/catch (fn [e]
-                  (js/console.error "Error while restoring repos: " e)))
-       (p/finally (fn []
-                    (state/set-db-restoring! false))))
+   (if (remote-index-export-mode?)
+     (p/let [_ (state/set-current-repo! "logseq_local_graph")
+             _ (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true)
+             _ (state/set-repos! [{:url "logseq_local_graph" :nfs? true}])
+             _ (mobile-util/hide-splash)
+             _ (state/set-db-restoring! false)
+             _ (web-nfs/ls-dir-files-with-path!
+                "graph"
+                {:ok-handler (fn [] (shortcut/refresh!))})]
+       nil)
+     (-> (p/let [repos (get-repos)
+                 _ (when (remote-web-graph?)
+                     (state/set-current-repo! "logseq_local_graph")
+                     (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true))
+                 _ (state/set-repos! repos)
+                 _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
+                 _ (when (remote-web-graph?)
+                     (p/let [status (fetch-remote-json "/api/index/status")
+                             local-db? (idb/has-item? remote-index-idb-key)]
+                       (let [marker (read-index-marker)]
+                         (when (and (:available status)
+                                    (:graph_rev status)
+                                    (:app_build status)
+                                    (or (not (marker-matches? marker (:graph_rev status) (:app_build status)))
+                                        (not local-db?)))
+                           (-> (hydrate-index-snapshot! status)
+                               (p/then (fn [_]
+                                         (js/console.log "Hydrated index snapshot" (:graph_rev status))))
+                               (p/catch (fn [e]
+                                          (js/console.warn "Index snapshot hydrate failed, will fall back:" e))))))))
+                 _ (-> (restore-and-setup! repos)
+                       (p/catch (fn [e]
+                                  (js/console.error "Restore graph failed:" e)
+                                  (state/set-db-restoring! false))))
+                 _ (when (remote-web-graph?)
+                     (p/let [version (fetch-remote-json "/api/version")
+                             remote-rev (:graph_rev version)
+                             app-build (:app_build version)
+                             marker (read-index-marker)
+                             db-ok? (and (seq (db/get-files "logseq_local_graph"))
+                                         (not (string/blank? (or (db/get-file "logseq_local_graph" "logseq/config.edn") ""))))
+                             stale? (and remote-rev
+                                         (not (marker-matches? marker remote-rev app-build)))]
+                       (when (and (or (not db-ok?) stale?)
+                                  (not (state/unlinked-dir? "graph")))
+                         (web-nfs/ls-dir-files-with-path!
+                          "graph"
+                          {:ok-handler (fn [] (shortcut/refresh!))}))))]
+           (when (mobile-util/native-platform?)
+             (state/restore-mobile-theme!)))
+         (p/catch (fn [e]
+                    (js/console.error "Error while restoring repos: " e)))
+         (p/finally (fn []
+                      (state/set-db-restoring! false)))))
 
    (db/run-batch-txs!)
    (file/<ratelimit-file-writes!)
