@@ -5,13 +5,18 @@
             [frontend.date :as date]
             [frontend.db :as db]
             [frontend.format.block :as block]
-            [frontend.handler.repo :as repo-handler]
-            [frontend.handler.repo-config :as repo-config-handler]
             [frontend.state :as state]
             [frontend.util :as util]
             [promesa.core :as p]))
 
 (defonce *index (atom nil))
+(defonce *parse-fn (atom nil))
+(defonce *set-config-fn (atom nil))
+
+(defn set-hooks!
+  [parse-fn set-config-fn]
+  (reset! *parse-fn parse-fn)
+  (reset! *set-config-fn set-config-fn))
 
 (defn active?
   []
@@ -101,13 +106,14 @@
           existing
           (let [pr (-> (fetch-file path)
                        (p/then (fn [content]
-                                 (repo-handler/parse-files-and-load-to-db!
-                                  repo
-                                  [{:file/path path
-                                    :file/content content
-                                    :file/last-modified-at (js/Date.now)}]
-                                  {:refresh? true
-                                   :re-render? true})
+                                 (when-let [parse-fn @*parse-fn]
+                                   (parse-fn
+                                    repo
+                                    [{:file/path path
+                                      :file/content content
+                                      :file/last-modified-at (js/Date.now)}]
+                                    {:refresh? true
+                                     :re-render? true}))
                                  (wait-file-in-db repo path)))
                        (p/then (fn [_]
                                  (mark-loaded! path)
@@ -174,9 +180,11 @@
     (set! (.-__logseqRemoteLite js/window) true)
     (set! (.-__logseqRemoteIndexFast js/window) true)
     (let [bootstrap (bootstrap-paths @*index)]
-      (p/let [_ (repo-handler/start-repo-db-if-not-exists! repo)
+      (p/let [_ (db/start-db-conn! repo)
+              _ (state/set-current-repo! repo)
               _ (p/let [content (fetch-file "logseq/config.edn")]
-                  (repo-config-handler/set-repo-config-state! repo content))
+                  (when-let [set-config-fn @*set-config-fn]
+                    (set-config-fn repo content)))
               _ (p/let [stubs (page-stubs paths)]
                   (when (seq stubs)
                     (db/transact! repo stubs)))
@@ -187,10 +195,11 @@
                                :file/content content
                                :file/last-modified-at (js/Date.now)}))
                           bootstrap))]
-        (repo-handler/parse-files-and-load-to-db!
-         repo files
-         {:refresh? true
-          :re-render? false})
+        (when-let [parse-fn @*parse-fn]
+          (parse-fn
+           repo files
+           {:refresh? true
+            :re-render? false}))
         (p/let [_ (p/all (map #(wait-file-in-db repo %) bootstrap))]
           (doseq [p bootstrap] (mark-loaded! p))
           (on-route! (state/get-route-match))

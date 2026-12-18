@@ -341,7 +341,9 @@
      (let [lite? (and (remote-web-graph?)
                       (not (string/includes? (str (.-search js/location)) "full_db=1")))]
        (if lite?
-         (-> (p/let [_ (state/set-current-repo! "logseq_local_graph")
+         (-> (p/let [_ (remote-lite/set-hooks! repo-handler/parse-files-and-load-to-db!
+                                               repo-config-handler/set-repo-config-state!)
+                     _ (state/set-current-repo! "logseq_local_graph")
                      _ (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true)
                      _ (state/set-repos! [{:url "logseq_local_graph" :nfs? true}])
                      _ (mobile-util/hide-splash)
