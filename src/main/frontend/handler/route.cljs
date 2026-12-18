@@ -6,6 +6,7 @@
             [frontend.db :as db]
             [frontend.db.model :as model]
             [frontend.handler.recent :as recent-handler]
+            [frontend.handler.remote-lite :as remote-lite]
             [frontend.handler.search :as search-handler]
             [frontend.handler.ui :as ui-handler]
             [frontend.state :as state]
@@ -181,6 +182,7 @@
     (swap! state/state assoc :route-match route)
     (update-page-title! route)
     (update-page-label! route)
+    (remote-lite/on-route! route)
     (if-let [anchor (get-in route [:query-params :anchor])]
       (jump-to-anchor! anchor)
       (js/setTimeout #(util/scroll-to (util/app-scroll-container-node)

@@ -26,6 +26,7 @@
             [frontend.handler.page :as page-handler]
             [frontend.handler.plugin-config :as plugin-config-handler]
             [frontend.handler.repo :as repo-handler]
+            [frontend.handler.remote-lite :as remote-lite]
             [frontend.handler.web.nfs :as web-nfs]
             [frontend.handler.repo-config :as repo-config-handler]
             [frontend.handler.ui :as ui-handler]
@@ -337,7 +338,25 @@
                 "graph"
                 {:ok-handler (fn [] (shortcut/refresh!))})]
        nil)
-     (-> (p/let [repos (get-repos)
+     (let [lite? (and (remote-web-graph?)
+                      (not (string/includes? (str (.-search js/location)) "full_db=1")))]
+       (if lite?
+         (-> (p/let [_ (state/set-current-repo! "logseq_local_graph")
+                     _ (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true)
+                     _ (state/set-repos! [{:url "logseq_local_graph" :nfs? true}])
+                     _ (mobile-util/hide-splash)
+                     _ (state/set-db-restoring! false)
+                     _ (remote-lite/start! "logseq_local_graph")]
+               (shortcut/refresh!)
+               (page-handler/init-commands!)
+               (state/pub-event! [:graph/restored "logseq_local_graph"]))
+             (p/catch (fn [e]
+                        (js/console.error "Remote lite startup failed, reloading full mode:" e)
+                        (reset! remote-lite/*index nil)
+                        (set! (.-__logseqRemoteLite js/window) false)
+                        (set! (.-__logseqRemoteIndexFast js/window) false)
+                        (set! (.-href js/location) "/?full_db=1"))))
+         (-> (p/let [repos (get-repos)
                  _ (when (remote-web-graph?)
                      (state/set-current-repo! "logseq_local_graph")
                      (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true))
@@ -389,7 +408,7 @@
          (p/catch (fn [e]
                     (js/console.error "Error while restoring repos: " e)))
          (p/finally (fn []
-                      (state/set-db-restoring! false)))))
+                      (state/set-db-restoring! false))))))
 
    (db/run-batch-txs!)
    (file/<ratelimit-file-writes!)

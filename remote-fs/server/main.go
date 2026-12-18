@@ -406,6 +406,55 @@ func (s *server) handleIndexSnapshot(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "00-main.db", st.ModTime(), f)
 }
 
+func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"paths": []string{}})
+		return
+	}
+	entries, err := s.walkFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list graph")
+		return
+	}
+	type hit struct {
+		path  string
+		score int
+	}
+	hits := make([]hit, 0, 32)
+	for _, e := range entries {
+		score := 0
+		if strings.Contains(strings.ToLower(e.Path), q) {
+			score += 2
+		}
+		if strings.Contains(strings.ToLower(e.Content), q) {
+			score++
+		}
+		if score > 0 {
+			hits = append(hits, hit{e.Path, score})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].path < hits[j].path
+	})
+	limit := 20
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	paths := make([]string, 0, len(hits))
+	for _, h := range hits {
+		paths = append(paths, h.path)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
+}
+
 func (s *server) handleOpenDir(w http.ResponseWriter, r *http.Request) {
 	entries, err := s.walkFiles()
 	if err != nil {
@@ -804,6 +853,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleIndexSnapshot(w, r)
 	case r.URL.Path == "/api/fs/open-dir":
 		s.handleOpenDir(w, r)
+	case r.URL.Path == "/api/fs/search-files":
+		s.handleSearchFiles(w, r)
 	case r.URL.Path == "/api/fs/read-file":
 		s.handleReadFile(w, r)
 	case r.URL.Path == "/api/fs/stat":

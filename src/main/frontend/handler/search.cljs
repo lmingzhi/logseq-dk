@@ -4,6 +4,7 @@
             [frontend.config :as config]
             [frontend.db :as db]
             [frontend.handler.notification :as notification]
+            [frontend.handler.remote-lite :as remote-lite]
             [frontend.search :as search]
             [frontend.state :as state]
             [frontend.util :as util]
@@ -28,22 +29,24 @@
                  limit 10}
             :as opts}]
    (when-not (string/blank? q)
-     (let [page-db-id (if (string? page-db-id)
-                        (:db/id (db/entity repo [:block/name (util/page-name-sanity-lc page-db-id)]))
-                        page-db-id)
-           opts (if page-db-id (assoc opts :page (str page-db-id)) opts)]
-       (p/let [blocks (search/block-search repo q opts)
-               pages-content (search/page-content-search repo q opts)]
-         (let [result (merge
-                       {:blocks blocks
-                        :has-more? (= limit (count blocks))}
-                       (when-not page-db-id
-                         {:pages-content pages-content
-                          :pages (search/page-search q)
-                          :files (search/file-search q)}))
-               search-key (if more? :search/more-result :search/result)]
-           (swap! state/state assoc search-key result)
-           result))))))
+     (p/let [_ (when (remote-lite/active?)
+                 (remote-lite/load-search-matches! q))
+             page-db-id (if (string? page-db-id)
+                          (:db/id (db/entity repo [:block/name (util/page-name-sanity-lc page-db-id)]))
+                          page-db-id)
+             opts (if page-db-id (assoc opts :page (str page-db-id)) opts)
+             blocks (search/block-search repo q opts)
+             pages-content (search/page-content-search repo q opts)]
+       (let [result (merge
+                     {:blocks blocks
+                      :has-more? (= limit (count blocks))}
+                     (when-not page-db-id
+                       {:pages-content pages-content
+                        :pages (search/page-search q)
+                        :files (search/file-search q)}))
+             search-key (if more? :search/more-result :search/result)]
+         (swap! state/state assoc search-key result)
+         result)))))
 
 (defn open-find-in-page!
   []

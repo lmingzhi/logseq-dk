@@ -26,6 +26,7 @@
             [frontend.handler.graph :as graph-handler]
             [frontend.handler.notification :as notification]
             [frontend.handler.page :as page-handler]
+            [frontend.handler.remote-lite :as remote-lite]
             [frontend.handler.route :as route-handler]
             [frontend.mixins :as mixins]
             [frontend.mobile.util :as mobile-util]
@@ -419,6 +420,7 @@
                                 (state/get-current-page))]
     (let [current-repo (state/sub :git/current-repo)
           repo (or repo current-repo)
+          _ (remote-lite/on-route! (state/get-route-match))
           page-name (util/page-name-sanity-lc path-page-name)
           block-id (parse-uuid page-name)
           block? (boolean block-id)
