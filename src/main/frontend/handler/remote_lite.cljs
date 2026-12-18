@@ -295,8 +295,22 @@
   (when (and (active?) (not @*global-graph) (not @*global-graph-loading))
     (reset! *global-graph-loading true)
     (-> (p/let [^js resp (js/fetch "/api/fs/graph")
-                data (when (.-ok resp) (.json resp))
-                raw (when data (js->clj data :keywordize-keys true))]
+                ^js data (when (.-ok resp) (.json resp))
+                raw (when data
+                      (let [^js pages-arr (gobj/get data "pages")
+                            ^js links-arr (gobj/get data "links")
+                            ^js tags-arr (gobj/get data "tags")]
+                        {:pages (mapv (fn [i]
+                                        (let [^js p (aget pages-arr i)]
+                                          {:name (gobj/get p "name")
+                                           :original (gobj/get p "original")
+                                           :journal (boolean (gobj/get p "journal"))}))
+                                      (range (alength pages-arr)))
+                         :links (mapv (fn [i]
+                                        (let [^js l (aget links-arr i)]
+                                          [(aget l 0) (aget l 1)]))
+                                      (range (alength links-arr)))
+                         :tags (vec (array-seq tags-arr))}))]
           (when raw
             (reset! *global-graph raw))
           (when-let [f @*rerender-fn] (f)))
