@@ -7,6 +7,7 @@
             [frontend.format.block :as block]
             [frontend.state :as state]
             [frontend.util :as util]
+            [goog.object :as gobj]
             [promesa.core :as p]))
 
 (defonce *index (atom nil))
@@ -175,7 +176,7 @@
   [repo]
   (p/let [^js resp (js/fetch "/api/fs/readdir?dir=graph")
           data (when (.-ok resp) (.json resp))
-          paths (vec (or (.-paths data) []))]
+          paths (vec (or (gobj/get data "paths") []))]
     (init-index! paths)
     (set! (.-__logseqRemoteLite js/window) true)
     (set! (.-__logseqRemoteIndexFast js/window) true)
@@ -211,5 +212,5 @@
     (let [repo (state/get-current-repo)]
       (p/let [^js resp (js/fetch (str "/api/fs/search-files?q=" (js/encodeURIComponent q)))
               data (when (.-ok resp) (.json resp))
-              paths (vec (or (.-paths data) []))]
+              paths (vec (or (gobj/get data "paths") []))]
         (p/all (map #(load-path! repo %) (take 12 paths)))))))
