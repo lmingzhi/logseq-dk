@@ -44,6 +44,7 @@ trap cleanup EXIT
 echo "[index] start graph_rev=$REV_BEFORE app_build=$APP_BUILD image=$INDEXER_IMAGE"
 docker run --rm --network host --cpus 2 --memory 2g \
   --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp \
   -v "$TMP_DIR:/out" \
   -e TARGET_URL="$API_BASE/?index_export=1" \
   -e OUT_PATH="/out/00-main.db" \
