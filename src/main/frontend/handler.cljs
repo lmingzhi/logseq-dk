@@ -246,13 +246,27 @@
                    (state/set-state! [:nfs/user-granted? "logseq_local_graph"] true))
                _ (state/set-repos! repos)
                _ (mobile-util/hide-splash) ;; hide splash as early as ui is stable
-               _ (restore-and-setup! repos)
-               _ (when (and (remote-web-graph?)
-                            (empty? (db/get-files "logseq_local_graph"))
-                            (not (state/unlinked-dir? "graph")))
-                   (web-nfs/ls-dir-files-with-path!
-                    "graph"
-                    {:ok-handler (fn [] (shortcut/refresh!))}))]
+               _ (-> (restore-and-setup! repos)
+                     (p/catch (fn [e]
+                                (js/console.error "Restore graph failed:" e)
+                                (state/set-db-restoring! false))))
+               _ (when (remote-web-graph?)
+                   (p/let [remote-rev (-> (js/fetch "/api/version")
+                                          (p/then (fn [^js r] (.json r)))
+                                          (p/then (fn [^js d] (.-graph_rev d)))
+                                          (p/catch (fn [_] nil)))
+                           local-rev (js/localStorage.getItem "logseq-remote-graph-rev")
+                           db-ok? (and (seq (db/get-files "logseq_local_graph"))
+                                       (not (string/blank? (or (db/get-file "logseq_local_graph" "logseq/config.edn") ""))))
+                           stale? (and remote-rev (not= remote-rev local-rev))]
+                     (when (and (or (not db-ok?) stale?)
+                                (not (state/unlinked-dir? "graph")))
+                       (web-nfs/ls-dir-files-with-path!
+                        "graph"
+                        {:ok-handler (fn []
+                                       (when remote-rev
+                                         (.setItem js/localStorage "logseq-remote-graph-rev" remote-rev))
+                                       (shortcut/refresh!))}))))]
          (when (mobile-util/native-platform?)
            (state/restore-mobile-theme!)))
        (p/catch (fn [e]
