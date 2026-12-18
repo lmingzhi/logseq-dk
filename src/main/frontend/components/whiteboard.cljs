@@ -9,6 +9,7 @@
             [frontend.db-mixins :as db-mixins]
             [frontend.db.model :as model]
             [frontend.handler.common :as common-handler]
+            [frontend.handler.remote-lite :as remote-lite]
             [frontend.handler.route :as route-handler]
             [frontend.handler.whiteboard :as whiteboard-handler]
             [frontend.modules.shortcut.core :as shortcut]
@@ -288,12 +289,23 @@
                                                                       {:extension? true})])})]]
      (tldraw-app page-name block-id)]))
 
+(defn- lite-whiteboard-loaded?
+  [name]
+  (or (not (remote-lite/active?))
+      (let [path (remote-lite/path-for-page name)]
+        (or (nil? path) (remote-lite/loaded? path)))))
+
 (rum/defc whiteboard-route <
 (shortcut/mixin :shortcut.handler/whiteboard false)
   [route-match]
   (let [name (get-in route-match [:parameters :path :name])
         {:keys [block-id]} (get-in route-match [:parameters :query])]
-    (whiteboard-page name block-id)))
+    (remote-lite/on-route! {:data {:name :whiteboard}
+                            :path-params {:name name}})
+    (if (lite-whiteboard-loaded? name)
+      (whiteboard-page name block-id)
+      [:div.flex.flex-1.items-center.justify-center.opacity-70
+       "Loading whiteboard..."])))
 
 (rum/defc onboarding-welcome
   [close-fn]
