@@ -83,32 +83,34 @@
      :links links}))
 
 (defn- lite-global-graph
-  [theme {:keys [journal? orphan-pages? builtin-pages?]}]
-  (if-let [{:keys [pages links tags]} (remote-lite/global-graph-data)]
-    (try
-      (let [dark? (= "dark" theme)
-            built-in-set (set (map string/lower-case default-db/built-in-pages-names))
-            selected (cond->> pages
-                       (not journal?) (remove :journal)
-                       (not builtin-pages?) (remove #(contains? built-in-set (string/lower-case (:original %)))))
-            orig-set (set (map :original selected))
-            links' (->> links
-                        (keep (fn [[a b]]
-                                (when (and (contains? orig-set a) (contains? orig-set b))
-                                  [a b])))
-                        distinct)
-            linked (set (flatten links'))
-            nodes (cond->> (map :original selected)
-                    (not orphan-pages?) (filter linked))
-            tag-set (set (filter orig-set tags))
-            page-links (reduce (fn [m [a b]] (-> (update m a inc) (update m b inc))) {} links')
-            current-page (or (:block/name (db/get-current-page)) "")
-            built-nodes (build-nodes dark? current-page page-links tag-set nodes [])]
-        {:nodes built-nodes
-         :links (build-links links')})
-      (catch :default e
-        (js/console.warn "lite-global-graph failed:" e)
-        {:nodes [] :links []}))
+  [theme settings]
+  (if-let [raw (remote-lite/global-graph-data)]
+    (let [dark? (= "dark" theme)
+          pages (:pages raw)
+          raw-links (:links raw)
+          show-journals? (:journal? settings)
+          show-builtin? (:builtin-pages? settings)
+          builtin-set (set (map string/lower-case default-db/built-in-pages-names))
+          allowed (fn [original]
+                    (not (and (not show-builtin?)
+                              (contains? builtin-set (string/lower-case original)))))
+          selected (filter (fn [p]
+                             (and (or show-journals? (not (:journal p)))
+                                  (allowed (:original p))))
+                           pages)
+          orig-set (set (map (fn [p] (:original p)) selected))
+          nodes (mapv (fn [p]
+                        (let [o (:original p)]
+                          {:id o :label o :size 8
+                           :color (if dark? "#93a1a1" "#999")}))
+                      selected)
+          links (->> raw-links
+                     (filter (fn [pair]
+                               (let [a (first pair) b (second pair)]
+                                 (and (contains? orig-set a) (contains? orig-set b)))))
+                     (map (fn [pair] {:source (first pair) :target (second pair)}))
+                     vec)]
+      {:nodes nodes :links links})
     (do
       (remote-lite/ensure-global-graph!)
       {:nodes [] :links []})))
