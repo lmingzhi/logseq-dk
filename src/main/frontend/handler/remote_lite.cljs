@@ -87,12 +87,12 @@
 
 (defn- wait-file-in-db
   [repo path]
-  (p/loop [n 0]
-    (cond
-      (db/file-exists? repo path) true
-      (> n 80) true
-      :else (p/let [_ (p/delay 50)]
-              (recur (inc n))))))
+  (letfn [(step [n]
+            (cond
+              (db/file-exists? repo path) (p/resolved true)
+              (> n 80) (p/resolved true)
+              :else (p/then (p/delay 50) (fn [_] (step (inc n))))))]
+    (step 0)))
 
 (defn load-path!
   [repo path]
