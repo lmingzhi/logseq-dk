@@ -59,6 +59,14 @@
             ;;  false)
 
 
+(declare remote-web-graph?)
+
+(defn- remote-readonly-fast?
+  []
+  (and (remote-web-graph?)
+       (exists? js/window)
+       (true? (.-__logseqRemoteIndexFast js/window))))
+
 (defn- watch-for-date!
   []
   (let [f (fn []
@@ -167,12 +175,6 @@
   []
   (and (not (util/electron?))
        (not (mobile-util/native-platform?))))
-
-(defn- remote-readonly-fast?
-  []
-  (and (remote-web-graph?)
-       (exists? js/window)
-       (true? (.-__logseqRemoteIndexFast js/window))))
 
 (declare get-repos-original)
 
