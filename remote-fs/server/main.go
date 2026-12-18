@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -506,6 +507,103 @@ func (s *server) handleBacklinks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
 }
 
+var (
+	pageRefRe = regexp.MustCompile(`\[\[([^\]\|#]+)`)
+	tagRefRe  = regexp.MustCompile(`#([A-Za-z0-9_\-\p{Han}/]+)`)
+)
+
+func (s *server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	entries, err := s.walkFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list graph")
+		return
+	}
+	type gpage struct {
+		Name     string `json:"name"`
+		Original string `json:"original"`
+		Journal  bool   `json:"journal"`
+	}
+	pages := make([]gpage, 0, 4096)
+	nameByLower := make(map[string]string, 4096)
+	pageByLower := make(map[string]gpage, 4096)
+	stems := make(map[string]string, 4096)
+	contentByPath := make(map[string]string, 4096)
+	for _, e := range entries {
+		p := e.Path
+		var stem, prefix string
+		isJournal := false
+		switch {
+		case strings.HasPrefix(p, "pages/"):
+			stem, prefix = strings.TrimSuffix(strings.TrimPrefix(p, "pages/"), path.Ext(p)), "pages/"
+		case strings.HasPrefix(p, "journals/"):
+			stem, prefix, isJournal = strings.TrimSuffix(strings.TrimPrefix(p, "journals/"), path.Ext(p)), "journals/", true
+		default:
+			continue
+		}
+		if stem == "" || prefix == "" {
+			continue
+		}
+		lower := strings.ToLower(stem)
+		if _, ok := pageByLower[lower]; ok {
+			continue
+		}
+		gp := gpage{Name: lower, Original: stem, Journal: isJournal}
+		pageByLower[lower] = gp
+		pages = append(pages, gp)
+		nameByLower[lower] = stem
+		stems[p] = lower
+		contentByPath[p] = e.Content
+	}
+	linkSet := make(map[[2]string]struct{})
+	tagSet := make(map[string]string)
+	for _, e := range entries {
+		srcLower, ok := stems[e.Path]
+		if !ok {
+			continue
+		}
+		src := nameByLower[srcLower]
+		for _, m := range pageRefRe.FindAllStringSubmatch(e.Content, -1) {
+			target := strings.ToLower(strings.TrimSpace(m[1]))
+			if orig, ok := nameByLower[target]; ok && orig != src {
+				linkSet[[2]string{src, orig}] = struct{}{}
+			}
+		}
+		for _, m := range tagRefRe.FindAllStringSubmatch(e.Content, -1) {
+			target := strings.ToLower(strings.TrimSpace(m[1]))
+			if orig, ok := nameByLower[target]; ok && orig != src {
+				linkSet[[2]string{src, orig}] = struct{}{}
+				tagSet[target] = orig
+			}
+		}
+	}
+	_ = contentByPath
+	links := make([][2]string, 0, len(linkSet))
+	for l := range linkSet {
+		links = append(links, l)
+	}
+	sort.Slice(links, func(i, j int) bool {
+		if links[i][0] != links[j][0] {
+			return links[i][0] < links[j][0]
+		}
+		return links[i][1] < links[j][1]
+	})
+	sort.Slice(pages, func(i, j int) bool { return pages[i].Name < pages[j].Name })
+	tags := make([]string, 0, len(tagSet))
+	for _, orig := range tagSet {
+		tags = append(tags, orig)
+	}
+	sort.Strings(tags)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pages": pages,
+		"links": links,
+		"tags":  tags,
+	})
+}
+
 func (s *server) handleOpenDir(w http.ResponseWriter, r *http.Request) {
 	entries, err := s.walkFiles()
 	if err != nil {
@@ -908,6 +1006,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleSearchFiles(w, r)
 	case r.URL.Path == "/api/fs/backlinks":
 		s.handleBacklinks(w, r)
+	case r.URL.Path == "/api/fs/graph":
+		s.handleGraph(w, r)
 	case r.URL.Path == "/api/fs/read-file":
 		s.handleReadFile(w, r)
 	case r.URL.Path == "/api/fs/stat":

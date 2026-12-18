@@ -13,12 +13,19 @@
 (defonce *index (atom nil))
 (defonce *parse-fn (atom nil))
 (defonce *set-config-fn (atom nil))
+(defonce *rerender-fn (atom nil))
 (defonce *backlinks-fetched (atom #{}))
+(defonce *global-graph (atom nil))
+(defonce *global-graph-loading (atom false))
+(defonce max-loaded-pages 60)
 
 (defn set-hooks!
-  [parse-fn set-config-fn]
-  (reset! *parse-fn parse-fn)
-  (reset! *set-config-fn set-config-fn))
+  ([parse-fn set-config-fn]
+   (set-hooks! parse-fn set-config-fn nil))
+  ([parse-fn set-config-fn rerender-fn]
+   (reset! *parse-fn parse-fn)
+   (reset! *set-config-fn set-config-fn)
+   (reset! *rerender-fn rerender-fn)))
 
 (defn active?
   []
@@ -56,7 +63,10 @@
      :path-set path-set
      :page->path page->path
      :loaded #{}
-     :loading {}}))
+     :loading {}
+     :loaded-order []
+     :pinned #{}
+     :max-loaded max-loaded-pages}))
 
 (defn init-index!
   [paths]
@@ -72,9 +82,51 @@
   [path]
   (boolean (get-in @*index [:loaded path])))
 
+(defn- current-route-path
+  []
+  (let [route (state/get-route-match)
+        route-name (get-in route [:data :name])
+        name (get-in route [:path-params :name])]
+    (when (and name (contains? #{:page :whiteboard} route-name))
+      (path-for-page name))))
+
+(defn- evict-old-pages!
+  [repo]
+  (when-let [idx @*index]
+    (let [order (:loaded-order idx)
+          limit (or (:max-loaded idx) max-loaded-pages)
+          protected (conj (or (:pinned idx) #{}) (current-route-path))]
+      (when (> (count order) limit)
+        (let [n-drop (- (count order) limit)
+              drop (vec (take n-drop (remove protected order)))
+              drop-set (set drop)
+              tx (when (seq drop)
+                   (concat (db/delete-files drop)
+                           (mapcat (fn [p]
+                                     (or (db/delete-blocks repo [p] false) []))
+                                   drop)))
+              kept-order (vec (remove drop-set order))]
+          (when (seq tx)
+            (db/transact! repo tx {:delete-files? true}))
+          (swap! *index
+                 (fn [m]
+                   (-> m
+                       (update :loaded #(apply disj % drop))
+                       (assoc :loaded-order kept-order)
+                       (update :loading #(apply dissoc % drop))))))))))
+
 (defn- mark-loaded!
-  [path]
-  (swap! *index update :loaded conj path))
+  [repo path]
+  (swap! *index
+         (fn [m]
+           (-> m
+               (update :loaded conj path)
+               (update :loaded-order
+                       (fn [order]
+                         (if (some #{path} order)
+                           order
+                           (conj (vec order) path)))))))
+  (evict-old-pages! repo))
 
 (defn- fetch-text
   [url]
@@ -118,7 +170,7 @@
                                      :re-render? true}))
                                  (wait-file-in-db repo path)))
                        (p/then (fn [_]
-                                 (mark-loaded! path)
+                                 (mark-loaded! repo path)
                                  true))
                        (p/catch (fn [e]
                                   (js/console.warn "remote-lite load failed:" path e)
@@ -174,10 +226,14 @@
         (keep
          (fn [path]
            (when (or (string/starts-with? path "pages/")
-                     (string/starts-with? path "journals/"))
+                     (string/starts-with? path "journals/")
+                     (string/starts-with? path "whiteboards/"))
              (when-let [s (stem path)]
                (try
-                 (block/page-name->map s true true)
+                 (let [m (block/page-name->map s true true)]
+                   (if (string/starts-with? path "whiteboards/")
+                     (assoc m :block/type "whiteboard")
+                     m))
                  (catch :default _ nil)))))
          paths)]
     (->> entries
@@ -194,9 +250,12 @@
           paths (vec (or (gobj/get data "paths") []))]
     (init-index! paths)
     (reset! *backlinks-fetched #{})
+    (reset! *global-graph nil)
+    (reset! *global-graph-loading false)
     (set! (.-__logseqRemoteLite js/window) true)
     (set! (.-__logseqRemoteIndexFast js/window) true)
     (let [bootstrap (bootstrap-paths @*index)]
+      (swap! *index assoc :pinned (set bootstrap))
       (p/let [_ (db/start-db-conn! repo)
               _ (state/set-current-repo! repo)
               config-content (p/let [content (fetch-file "logseq/config.edn")]
@@ -223,9 +282,28 @@
            {:refresh? true
             :re-render? false}))
         (p/let [_ (p/all (map #(wait-file-in-db repo %) bootstrap))]
-          (doseq [p bootstrap] (mark-loaded! p))
+          (doseq [p bootstrap] (mark-loaded! repo p))
           (on-route! (state/get-route-match))
           true)))))
+
+(defn global-graph-data
+  []
+  @*global-graph)
+
+(defn ensure-global-graph!
+  []
+  (when (and (active?) (not @*global-graph) (not @*global-graph-loading))
+    (reset! *global-graph-loading true)
+    (-> (p/let [^js resp (js/fetch "/api/fs/graph")
+                data (when (.-ok resp) (.json resp))
+                raw (when data (js->clj data :keywordize-keys true))]
+          (when raw
+            (reset! *global-graph raw))
+          (when-let [f @*rerender-fn] (f)))
+        (p/catch (fn [e]
+                   (js/console.warn "remote-lite global graph failed:" e)))
+        (p/finally (fn [_]
+                     (reset! *global-graph-loading false))))))
 
 (defn load-search-matches!
   [q]
