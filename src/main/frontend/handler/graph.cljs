@@ -85,49 +85,38 @@
 (defn- lite-global-graph
   [theme {:keys [journal? orphan-pages? builtin-pages?]}]
   (if-let [{:keys [pages links tags]} (remote-lite/global-graph-data)]
-    (let [dark? (= "dark" theme)
-          built-in-set (set (map string/lower-case default-db/built-in-pages-names))
-          selected (cond->> pages
-                     (not journal?) (remove :journal)
-                     (not builtin-pages?) (remove #(contains? built-in-set (string/lower-case (:original %)))))
-          orig-set (set (map :original selected))
-          links' (->> links
-                      (keep (fn [[a b]]
-                              (when (and (contains? orig-set a) (contains? orig-set b))
-                                [a b])))
-                      distinct)
-          linked (set (flatten links'))
-          nodes (cond->> (map :original selected)
-                  (not orphan-pages?) (filter linked))
-          tag-set (set (filter orig-set tags))
-          page-links (reduce (fn [m [a b]] (-> (update m a inc) (update m b inc))) {} links')
-          current-page (or (:block/name (db/get-current-page)) "")
-          built-nodes (build-nodes dark? current-page page-links tag-set nodes [])]
-      {:nodes built-nodes
-       :links (build-links links')})
+    (try
+      (let [dark? (= "dark" theme)
+            built-in-set (set (map string/lower-case default-db/built-in-pages-names))
+            selected (cond->> pages
+                       (not journal?) (remove :journal)
+                       (not builtin-pages?) (remove #(contains? built-in-set (string/lower-case (:original %)))))
+            orig-set (set (map :original selected))
+            links' (->> links
+                        (keep (fn [[a b]]
+                                (when (and (contains? orig-set a) (contains? orig-set b))
+                                  [a b])))
+                        distinct)
+            linked (set (flatten links'))
+            nodes (cond->> (map :original selected)
+                    (not orphan-pages?) (filter linked))
+            tag-set (set (filter orig-set tags))
+            page-links (reduce (fn [m [a b]] (-> (update m a inc) (update m b inc))) {} links')
+            current-page (or (:block/name (db/get-current-page)) "")
+            built-nodes (build-nodes dark? current-page page-links tag-set nodes [])]
+        {:nodes built-nodes
+         :links (build-links links')})
+      (catch :default e
+        (js/console.warn "lite-global-graph failed:" e)
+        {:nodes [] :links []}))
     (do
       (remote-lite/ensure-global-graph!)
       {:nodes [] :links []})))
 
 (defn- lite-page-graph
-  [page theme]
-  (let [raw (remote-lite/global-graph-data)]
-    (if-not raw
-      (do
-        (remote-lite/ensure-global-graph!)
-        {:nodes [] :links []})
-      (let [dark? (= "dark" theme)
-            {:keys [pages links tags]} raw
-            lc (string/lower-case page)
-            page-orig (or (some (fn [p] (when (= (:name p) lc) (:original p))) pages) page)
-            links' (->> links
-                        (filter (fn [[a b]] (or (= a page-orig) (= b page-orig))))
-                        distinct)
-            nodes (set (concat [page-orig] (mapcat identity links')))
-            page-links (reduce (fn [m [a b]] (-> (update m a inc) (update m b inc))) {} links')
-            tag-set (set (filter nodes tags))]
-        {:nodes (build-nodes dark? (string/lower-case page) page-links tag-set nodes [])
-         :links (build-links links')}))))
+  [_page _theme]
+  (remote-lite/ensure-global-graph!)
+  {:nodes [] :links []})
 
 (defn build-global-graph
   [theme {:keys [journal? orphan-pages? builtin-pages? excluded-pages?] :as settings}]
