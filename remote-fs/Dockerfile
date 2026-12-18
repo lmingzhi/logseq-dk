@@ -18,13 +18,9 @@ COPY --from=node-tools /opt/yarn-v1.22.22 /opt/yarn-v1.22.22
 
 WORKDIR /data
 
-COPY package.json yarn.lock ./
-COPY tldraw tldraw
-COPY packages packages
+COPY . .
 
 RUN yarn config set network-timeout 600000 -g && yarn install --network-timeout 600000
-
-COPY . .
 
 RUN yarn release
 
