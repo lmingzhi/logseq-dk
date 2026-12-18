@@ -455,6 +455,35 @@ func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
 }
 
+func (s *server) handleBacklinks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("name")))
+	if name == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"paths": []string{}})
+		return
+	}
+	entries, err := s.walkFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list graph")
+		return
+	}
+	needle := "[[" + name + "]]"
+	paths := make([]string, 0, 16)
+	for _, e := range entries {
+		if strings.Contains(strings.ToLower(e.Content), needle) {
+			paths = append(paths, e.Path)
+			if len(paths) >= 20 {
+				break
+			}
+		}
+	}
+	sort.Strings(paths)
+	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
+}
+
 func (s *server) handleOpenDir(w http.ResponseWriter, r *http.Request) {
 	entries, err := s.walkFiles()
 	if err != nil {
@@ -855,6 +884,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleOpenDir(w, r)
 	case r.URL.Path == "/api/fs/search-files":
 		s.handleSearchFiles(w, r)
+	case r.URL.Path == "/api/fs/backlinks":
+		s.handleBacklinks(w, r)
 	case r.URL.Path == "/api/fs/read-file":
 		s.handleReadFile(w, r)
 	case r.URL.Path == "/api/fs/stat":

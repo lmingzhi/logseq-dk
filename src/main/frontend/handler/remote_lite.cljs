@@ -13,6 +13,7 @@
 (defonce *index (atom nil))
 (defonce *parse-fn (atom nil))
 (defonce *set-config-fn (atom nil))
+(defonce *backlinks-fetched (atom #{}))
 
 (defn set-hooks!
   [parse-fn set-config-fn]
@@ -127,6 +128,18 @@
             (swap! *index assoc-in [:loading path] pr)
             pr))))))
 
+(defn load-backlinks!
+  [repo name]
+  (when (and (active?) repo name)
+    (when-not (contains? @*backlinks-fetched name)
+      (swap! *backlinks-fetched conj name)
+      (-> (p/let [^js resp (js/fetch (str "/api/fs/backlinks?name=" (js/encodeURIComponent name)))
+                  data (when (.-ok resp) (.json resp))
+                  paths (vec (or (gobj/get data "paths") []))]
+            (p/all (map #(load-path! repo %) (take 8 paths))))
+          (p/catch (fn [e]
+                     (js/console.warn "remote-lite backlinks failed:" name e)))))))
+
 (defn on-route!
   [route]
   (when (active?)
@@ -135,7 +148,9 @@
           name (get-in route [:path-params :name])]
       (when (and repo name (contains? #{:page :whiteboard} route-name))
         (when-let [path (path-for-page name)]
-          (load-path! repo path)))))
+          (load-path! repo path)
+          (when (= route-name :page)
+            (load-backlinks! repo name))))))
   nil)
 
 (defn- bootstrap-paths
@@ -178,23 +193,29 @@
           data (when (.-ok resp) (.json resp))
           paths (vec (or (gobj/get data "paths") []))]
     (init-index! paths)
+    (reset! *backlinks-fetched #{})
     (set! (.-__logseqRemoteLite js/window) true)
     (set! (.-__logseqRemoteIndexFast js/window) true)
     (let [bootstrap (bootstrap-paths @*index)]
       (p/let [_ (db/start-db-conn! repo)
               _ (state/set-current-repo! repo)
-              _ (p/let [content (fetch-file "logseq/config.edn")]
-                  (when-let [set-config-fn @*set-config-fn]
-                    (set-config-fn repo content)))
+              config-content (p/let [content (fetch-file "logseq/config.edn")]
+                               (when-let [set-config-fn @*set-config-fn]
+                                 (set-config-fn repo content))
+                               content)
               _ (p/let [stubs (page-stubs paths)]
                   (when (seq stubs)
                     (db/transact! repo stubs)))
               files (p/all
                      (map (fn [path]
-                            (p/let [content (fetch-file path)]
-                              {:file/path path
-                               :file/content content
-                               :file/last-modified-at (js/Date.now)}))
+                            (if (= path "logseq/config.edn")
+                              (p/resolved {:file/path path
+                                           :file/content config-content
+                                           :file/last-modified-at (js/Date.now)})
+                              (p/let [content (fetch-file path)]
+                                {:file/path path
+                                 :file/content content
+                                 :file/last-modified-at (js/Date.now)})))
                           bootstrap))]
         (when-let [parse-fn @*parse-fn]
           (parse-fn
