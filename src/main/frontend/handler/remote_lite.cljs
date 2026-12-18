@@ -72,6 +72,10 @@
   [paths]
   (reset! *index (build-index paths)))
 
+(defn index-ready?
+  []
+  (some? @*index))
+
 (defn path-for-page
   [name]
   (when-let [idx @*index]

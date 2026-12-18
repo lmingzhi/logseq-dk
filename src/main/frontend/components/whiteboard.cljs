@@ -292,8 +292,9 @@
 (defn- lite-whiteboard-loaded?
   [name]
   (or (not (remote-lite/active?))
-      (let [path (remote-lite/path-for-page name)]
-        (or (nil? path) (remote-lite/loaded? path)))))
+      (and (remote-lite/index-ready?)
+           (let [path (remote-lite/path-for-page name)]
+             (or (nil? path) (remote-lite/loaded? path))))))
 
 (rum/defc whiteboard-route <
 (shortcut/mixin :shortcut.handler/whiteboard false)
