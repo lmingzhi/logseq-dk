@@ -471,9 +471,31 @@ func (s *server) handleBacklinks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	needle := "[[" + name + "]]"
+	tagRef := "#" + name
 	paths := make([]string, 0, 16)
 	for _, e := range entries {
-		if strings.Contains(strings.ToLower(e.Content), needle) {
+		lower := strings.ToLower(e.Content)
+		hit := strings.Contains(lower, needle)
+		if !hit && strings.Contains(lower, tagRef) {
+			for from := 0; ; {
+				i := strings.Index(lower[from:], tagRef)
+				if i < 0 {
+					break
+				}
+				end := from + i + len(tagRef)
+				nextBoundary := end >= len(lower)
+				if !nextBoundary {
+					c := lower[end]
+					nextBoundary = !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/')
+				}
+				if nextBoundary {
+					hit = true
+					break
+				}
+				from = end
+			}
+		}
+		if hit {
 			paths = append(paths, e.Path)
 			if len(paths) >= 20 {
 				break
