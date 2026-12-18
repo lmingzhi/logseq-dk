@@ -7,11 +7,56 @@ API_BASE="${LOGSEQ_API_BASE:-http://127.0.0.1:3001}"
 INDEXER_IMAGE="${LOGSEQ_INDEXER_IMAGE:-logseq-indexer:bookworm-chromium}"
 LOCK_FILE="$INDEX_DIR/.build.lock"
 
+ASSUME_LOCK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --assume-lock) ASSUME_LOCK=1 ;;
+    *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
 mkdir -p "$INDEX_DIR"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-  echo "ERROR: build lock busy: $LOCK_FILE (rebuild or another index build in progress)" >&2
-  exit 75
+if [ "$ASSUME_LOCK" -eq 1 ]; then
+  # Caller (logseq-sync-pipeline) must hold an flock on LOCK_FILE and pass it via inherited fd 9.
+  # Validate fd, inode, token and /proc/locks entry to prevent misuse breaking the mutual-exclusion invariant.
+  python3 - "$LOCK_FILE" <<'PY' || { echo "ERROR: --assume-lock validation failed (fd/inode/proc-locks); refusing to run" >&2; exit 75; }
+import os, sys
+lock = sys.argv[1]
+fd = os.environ.get("LOGSEQ_BUILD_LOCK_FD", "")
+path = os.environ.get("LOGSEQ_BUILD_LOCK_PATH", "")
+token = os.environ.get("LOGSEQ_BUILD_LOCK_TOKEN", "")
+if fd != "9" or not path or path != lock or not token:
+    sys.exit(1)
+fdpath = f"/proc/self/fd/{fd}"
+try:
+    st_fd = os.stat(fdpath)
+    st_lock = os.stat(lock)
+except OSError:
+    sys.exit(1)
+if st_fd.st_dev != st_lock.st_dev or st_fd.st_ino != st_lock.st_ino:
+    sys.exit(1)
+calc = f"{os.major(st_lock.st_dev):02x}:{os.minor(st_lock.st_dev):02x}:{st_lock.st_ino}"
+if token != calc:
+    sys.exit(1)
+found = False
+try:
+    with open("/proc/locks", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 6 and parts[1] == "FLOCK" and parts[2] == "ADVISORY" and parts[3] == "WRITE" and parts[5] == calc:
+                found = True
+                break
+except OSError:
+    sys.exit(1)
+sys.exit(0 if found else 1)
+PY
+else
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "ERROR: build lock busy: $LOCK_FILE (rebuild or another index build in progress)" >&2
+    exit 75
+  fi
 fi
 
 read_rev() {
