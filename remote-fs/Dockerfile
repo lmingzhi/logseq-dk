@@ -9,18 +9,22 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
 ENV http_proxy=${HTTP_PROXY} https_proxy=${HTTPS_PROXY} no_proxy=${NO_PROXY} \
-    HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} NO_PROXY=${NO_PROXY}
+    HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} NO_PROXY=${NO_PROXY} \
+    ELECTRON_SKIP_BINARY_DOWNLOAD=1
 
 COPY --from=node-tools /usr/local/bin/ /usr/local/bin/
 COPY --from=node-tools /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
 COPY --from=node-tools /opt/yarn-v1.22.22 /opt/yarn-v1.22.22
 
-
 WORKDIR /data
 
-COPY . .
+COPY package.json yarn.lock ./
+COPY tldraw tldraw
+COPY packages packages
 
 RUN yarn config set network-timeout 600000 -g && yarn install --network-timeout 600000
+
+COPY . .
 
 RUN yarn release
 
