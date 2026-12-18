@@ -134,12 +134,18 @@
   (when (and (not (util/electron?))
              (not (mobile-util/native-platform?))
              (not config/publishing?))
-    (-> (p/let [_ (db/persist! repo)
-                ^js r (js/fetch "/api/version")
-                ^js d (.json r)]
-          (when-let [rev (.-graph_rev d)]
-            (.setItem js/localStorage "logseq-remote-graph-rev-v2" rev)))
-        (p/catch (fn [e] (js/console.error "Remote graph rev marker failed:" e)))))
+    (if (and (exists? js/window)
+             (string/includes? (str (.-search js/location)) "index_export=1"))
+      (set! (.-__logseqIndexReady js/window) true)
+      (-> (p/let [_ (db/persist! repo)
+                  ^js r (js/fetch "/api/version")
+                  ^js d (.json r)
+                  rev (.-graph_rev d)
+                  build (.-app_build d)]
+            (when (and rev build)
+              (.setItem js/localStorage "logseq-remote-index-marker-v3"
+                        (.stringify js/JSON (clj->js {:graph_rev rev :app_build build})))))
+          (p/catch (fn [e] (js/console.error "Remote graph rev marker failed:" e))))))
   (plugin-handler/hook-plugin-app :graph-after-indexed {:repo repo :empty-graph? empty-graph?})
   (when (state/setups-picker?)
     (if empty-graph?

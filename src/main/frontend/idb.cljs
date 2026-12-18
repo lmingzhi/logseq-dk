@@ -63,6 +63,12 @@
   (when @store
     (idb-keyval/keys @store)))
 
+(defn has-item?
+  [key]
+  (when (and key @store)
+    (p/let [ks (idb-keyval/keys @store)]
+      (boolean (some #(= key %) ks)))))
+
 (defn get-nfs-dbs
   []
   (p/let [ks (get-keys)]

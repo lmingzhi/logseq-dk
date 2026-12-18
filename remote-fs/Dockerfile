@@ -39,9 +39,11 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 
 # Runner: static frontend + Go bridge, non-root uid 1000 (no apt needed)
 FROM debian:bookworm-slim
+ARG SRC_COMMIT=unknown
 
 COPY --from=frontend-builder /data/static /app/static
 COPY --from=bridge-builder /logseq-bridge /app/logseq-bridge
+RUN printf '%s\n' "${SRC_COMMIT}" > /app/SRC_COMMIT
 
 USER 1000:1000
 EXPOSE 3001

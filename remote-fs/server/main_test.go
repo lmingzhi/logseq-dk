@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +38,7 @@ func newTestServer(t *testing.T, allowWrite bool) (*server, string) {
 		"logseq/config.edn":           "{:preferred-format :markdown}",
 		"assets/pic.png":              "PNGDATA",
 		"1Password.opvault/secret.md": "secret",
-		"pages/ignored.txt":            "ignored",
+		"pages/ignored.txt":           "ignored",
 	}
 	for rel, content := range files {
 		p := filepath.Join(graph, filepath.FromSlash(rel))
@@ -145,7 +147,7 @@ func TestWriteReadAndRecycle(t *testing.T) {
 		t.Fatalf("write status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var writeResp struct {
-		OK    bool  `json:"ok"`
+		OK    bool   `json:"ok"`
 		Path  string `json:"path"`
 		Mtime int64  `json:"mtime"`
 		Size  int64  `json:"size"`
@@ -255,6 +257,106 @@ func TestWriteAllowsSensitivePathRejected(t *testing.T) {
 	s.ServeHTTP(rec, req)
 	if rec.Code == http.StatusOK {
 		t.Fatal("sensitive path write should fail")
+	}
+}
+
+func TestIndexStatusAndSnapshot(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	s.appBuild = "test-build-abc"
+	if err := os.WriteFile(filepath.Join(graph, "REVISION"), []byte("graph_rev=2026-12-18 10:24:55\nsrc_rev=2026-12-17 23:55:16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx := filepath.Join(filepath.Dir(graph), "index")
+	if err := os.MkdirAll(idx, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.indexDir = idx
+	content := []byte("serialized-datascript-db")
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	writeMeta := func(graphRev, appBuild, shaStr string, size int64) {
+		t.Helper()
+		meta := indexMeta{
+			GraphRev: graphRev,
+			SrcRev:   "2026-12-17 23:55:16",
+			AppBuild: appBuild,
+			Kind:     "logseq-datascript-transit",
+			Size:     size,
+			SHA256:   shaStr,
+			BuiltAt:  "2026-12-18T12:00:00Z",
+		}
+		b, _ := json.Marshal(meta)
+		if err := os.WriteFile(filepath.Join(idx, "meta.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(idx, "00-main.db"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeMeta("2026-12-18 10:24:55", "test-build-abc", sha, int64(len(content)))
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/index/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status code=%d", rec.Code)
+	}
+	var status map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status["available"] != true || status["graph_rev"] != "2026-12-18 10:24:55" ||
+		status["app_build"] != "test-build-abc" || status["sha256"] != sha || status["size"] != float64(len(content)) {
+		t.Fatalf("unexpected status: %+v", status)
+	}
+
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/index/snapshot", nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), content) {
+		t.Fatalf("snapshot code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	etag := rec.Header().Get("ETag")
+	if etag != `"`+sha+`"` || rec.Header().Get("X-Index-Graph-Rev") != "2026-12-18 10:24:55" {
+		t.Fatalf("unexpected headers: etag=%q rev=%q", etag, rec.Header().Get("X-Index-Graph-Rev"))
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/index/snapshot", nil)
+	req.Header.Set("If-None-Match", etag)
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/index/snapshot", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("post snapshot expected 405 got %d", rec.Code)
+	}
+
+	// graph_rev mismatch -> unavailable + 404
+	writeMeta("2026-12-18 09:00:00", "test-build-abc", sha, int64(len(content)))
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/index/status", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status["available"] != false || status["reason"] != "graph_rev_mismatch" {
+		t.Fatalf("expected graph_rev_mismatch: %+v", status)
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/index/snapshot", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("mismatched snapshot expected 404 got %d", rec.Code)
+	}
+
+	// app_build mismatch -> unavailable
+	writeMeta("2026-12-18 10:24:55", "other-build", sha, int64(len(content)))
+	status = map[string]any{}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/index/status", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status["available"] != false || status["reason"] != "app_build_mismatch" {
+		t.Fatalf("expected app_build_mismatch: %+v", status)
 	}
 }
 

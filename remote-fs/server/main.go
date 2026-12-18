@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,6 +26,18 @@ type server struct {
 	graphRoot  string
 	graphName  string
 	allowWrite bool
+	indexDir   string
+	appBuild   string
+}
+
+type indexMeta struct {
+	GraphRev string `json:"graph_rev"`
+	SrcRev   string `json:"src_rev"`
+	AppBuild string `json:"app_build"`
+	Kind     string `json:"kind"`
+	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256"`
+	BuiltAt  string `json:"built_at"`
 }
 
 type fileEntry struct {
@@ -45,10 +59,10 @@ var allowedExt = map[string]bool{
 }
 
 var deniedNames = map[string]bool{
-	".claude":           true,
-	"1Password.opvault": true,
+	".claude":            true,
+	"1Password.opvault":  true,
 	".note_index.sqlite": true,
-	".DS_Store":         true,
+	".DS_Store":          true,
 }
 
 func (s *server) resolvePath(rel string, allowSensitive bool) (string, error) {
@@ -236,13 +250,7 @@ func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *server) handleVersion(w http.ResponseWriter, _ *http.Request) {
-	resp := map[string]any{
-		"graph":       s.graphName,
-		"allow_write": s.allowWrite,
-		"graph_rev":   "",
-		"src_rev":     "",
-	}
+func (s *server) readRevision() (graphRev string, srcRev string) {
 	if data, err := os.ReadFile(filepath.Join(s.graphRoot, "REVISION")); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			parts := strings.SplitN(strings.TrimSpace(line), "=", 2)
@@ -251,13 +259,151 @@ func (s *server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 			}
 			switch parts[0] {
 			case "graph_rev":
-				resp["graph_rev"] = parts[1]
+				graphRev = parts[1]
 			case "src_rev":
-				resp["src_rev"] = parts[1]
+				srcRev = parts[1]
 			}
 		}
 	}
+	return
+}
+
+func detectAppBuild(staticDir string) string {
+	if v := strings.TrimSpace(os.Getenv("APP_BUILD")); v != "" {
+		return v
+	}
+	commit := "unknown"
+	for _, p := range []string{"/app/SRC_COMMIT", filepath.Join(filepath.Dir(staticDir), "SRC_COMMIT")} {
+		if data, err := os.ReadFile(p); err == nil {
+			if v := strings.TrimSpace(string(data)); v != "" {
+				commit = v
+				break
+			}
+		}
+	}
+	f, err := os.Open(filepath.Join(staticDir, "js", "main.js"))
+	if err != nil {
+		return commit + "-dev"
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return commit + "-dev"
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if len(sum) > 12 {
+		sum = sum[:12]
+	}
+	return commit + "-" + sum
+}
+
+func (s *server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	graphRev, srcRev := s.readRevision()
+	resp := map[string]any{
+		"graph":       s.graphName,
+		"allow_write": s.allowWrite,
+		"graph_rev":   graphRev,
+		"src_rev":     srcRev,
+		"app_build":   s.appBuild,
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) loadIndexMeta() (*indexMeta, string) {
+	if s.indexDir == "" {
+		return nil, "index_dir_not_configured"
+	}
+	data, err := os.ReadFile(filepath.Join(s.indexDir, "meta.json"))
+	if err != nil {
+		return nil, "meta_missing"
+	}
+	var meta indexMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return nil, "meta_invalid"
+	}
+	graphRev, _ := s.readRevision()
+	if graphRev == "" || meta.GraphRev != graphRev {
+		return nil, "graph_rev_mismatch"
+	}
+	if meta.AppBuild == "" || meta.AppBuild != s.appBuild {
+		return nil, "app_build_mismatch"
+	}
+	st, err := os.Stat(filepath.Join(s.indexDir, "00-main.db"))
+	if err != nil || st.IsDir() {
+		return nil, "snapshot_missing"
+	}
+	if meta.Size <= 0 || st.Size() != meta.Size {
+		return nil, "size_mismatch"
+	}
+	if meta.SHA256 == "" {
+		return nil, "sha256_missing"
+	}
+	return &meta, ""
+}
+
+func (s *server) handleIndexStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	graphRev, srcRev := s.readRevision()
+	resp := map[string]any{
+		"available": false,
+		"graph_rev": graphRev,
+		"src_rev":   srcRev,
+		"app_build": s.appBuild,
+	}
+	meta, reason := s.loadIndexMeta()
+	if meta == nil {
+		resp["reason"] = reason
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp["available"] = true
+	resp["graph_rev"] = meta.GraphRev
+	resp["src_rev"] = meta.SrcRev
+	resp["app_build"] = meta.AppBuild
+	resp["kind"] = meta.Kind
+	resp["size"] = meta.Size
+	resp["sha256"] = meta.SHA256
+	resp["built_at"] = meta.BuiltAt
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) handleIndexSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	meta, reason := s.loadIndexMeta()
+	if meta == nil {
+		writeErr(w, http.StatusNotFound, reason)
+		return
+	}
+	target := filepath.Join(s.indexDir, "00-main.db")
+	f, err := os.Open(target)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "snapshot unavailable")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "stat failed")
+		return
+	}
+	etag := `"` + meta.SHA256 + `"`
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("X-Index-SHA256", meta.SHA256)
+	w.Header().Set("X-Index-Graph-Rev", meta.GraphRev)
+	w.Header().Set("X-Index-App-Build", meta.AppBuild)
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	http.ServeContent(w, r, "00-main.db", st.ModTime(), f)
 }
 
 func (s *server) handleOpenDir(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +798,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleHealth(w, r)
 	case r.URL.Path == "/api/version":
 		s.handleVersion(w, r)
+	case r.URL.Path == "/api/index/status":
+		s.handleIndexStatus(w, r)
+	case r.URL.Path == "/api/index/snapshot":
+		s.handleIndexSnapshot(w, r)
 	case r.URL.Path == "/api/fs/open-dir":
 		s.handleOpenDir(w, r)
 	case r.URL.Path == "/api/fs/read-file":
@@ -696,11 +846,12 @@ func healthCheck(url string) int {
 
 func main() {
 	var (
-		listen      = flag.String("listen", "0.0.0.0:3001", "listen address")
-		staticDir   = flag.String("static", "/app/static", "static files directory")
-		graphDir    = flag.String("graph", "/graphroot/00-main", "graph data directory")
-		allowWrite  = flag.Bool("allow-write", false, "allow write endpoints")
-		healthURL   = flag.String("health-check", "", "perform HTTP health check against URL and exit")
+		listen     = flag.String("listen", "0.0.0.0:3001", "listen address")
+		staticDir  = flag.String("static", "/app/static", "static files directory")
+		graphDir   = flag.String("graph", "/graphroot/00-main", "graph data directory")
+		indexDir   = flag.String("index-dir", "", "optional prebuilt index directory")
+		allowWrite = flag.Bool("allow-write", false, "allow write endpoints")
+		healthURL  = flag.String("health-check", "", "perform HTTP health check against URL and exit")
 	)
 	flag.Parse()
 
@@ -722,14 +873,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "invalid static dir:", err)
 		os.Exit(2)
 	}
+	absIndex := ""
+	if strings.TrimSpace(*indexDir) != "" {
+		absIndex, err = filepath.Abs(*indexDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid index dir:", err)
+			os.Exit(2)
+		}
+	}
 	s := &server{
 		staticDir:  absStatic,
 		graphRoot:  absGraph,
 		graphName:  filepath.Base(absGraph),
 		allowWrite: *allowWrite,
+		indexDir:   absIndex,
+		appBuild:   detectAppBuild(absStatic),
 	}
-	fmt.Fprintf(os.Stderr, "logseq-bridge listen=%s static=%s graph=%s allow_write=%v\n",
-		*listen, s.staticDir, s.graphRoot, s.allowWrite)
+	fmt.Fprintf(os.Stderr, "logseq-bridge listen=%s static=%s graph=%s index_dir=%s app_build=%s allow_write=%v\n",
+		*listen, s.staticDir, s.graphRoot, s.indexDir, s.appBuild, s.allowWrite)
 	if err := http.ListenAndServe(*listen, s); err != nil {
 		fmt.Fprintln(os.Stderr, "server error:", err)
 		os.Exit(1)
