@@ -257,3 +257,34 @@ func TestWriteAllowsSensitivePathRejected(t *testing.T) {
 		t.Fatal("sensitive path write should fail")
 	}
 }
+
+func TestReaddirReturnsRecursiveMarkupPaths(t *testing.T) {
+	s, _ := newTestServer(t, false)
+	req := httptest.NewRequest(http.MethodGet, "/api/fs/readdir?dir=graph", nil)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"pages/hello.md": true, "journals/2026_12_18.md": true, "logseq/config.edn": true}
+	got := map[string]bool{}
+	for _, p := range resp.Paths {
+		got[p] = true
+	}
+	for p := range want {
+		if !got[p] {
+			t.Fatalf("missing recursive path %q in %v", p, resp.Paths)
+		}
+	}
+	for _, p := range resp.Paths {
+		if strings.Contains(p, "1Password") || strings.HasSuffix(p, "ignored.txt") {
+			t.Fatalf("unexpected path %q", p)
+		}
+	}
+}

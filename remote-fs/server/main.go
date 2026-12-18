@@ -322,32 +322,44 @@ func (s *server) handleStat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *server) handleReaddir(w http.ResponseWriter, r *http.Request) {
-	dir := r.URL.Query().Get("dir")
-	var target string
-	var err error
-	if dir == "" || dir == "graph" || dir == s.graphName {
-		target = s.graphRoot
-	} else {
-		target, err = s.resolvePath(dir, false)
+func (s *server) listMarkupPaths() ([]string, error) {
+	paths := make([]string, 0, 4096)
+	err := filepath.WalkDir(s.graphRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
+			return nil
 		}
+		rel, relErr := filepath.Rel(s.graphRoot, p)
+		if relErr != nil || rel == "." {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if skipDir(rel, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if checkDenied(rel) != nil {
+			return nil
+		}
+		if !allowedExt[strings.ToLower(filepath.Ext(d.Name()))] {
+			return nil
+		}
+		paths = append(paths, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	info, err := os.Stat(target)
-	if err != nil || !info.IsDir() {
-		writeErr(w, http.StatusNotFound, "directory not found")
-		return
-	}
-	entries, err := os.ReadDir(target)
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func (s *server) handleReaddir(w http.ResponseWriter, r *http.Request) {
+	paths, err := s.listMarkupPaths()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "readdir failed")
 		return
-	}
-	paths := make([]string, 0, len(entries))
-	for _, e := range entries {
-		paths = append(paths, e.Name())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
 }
