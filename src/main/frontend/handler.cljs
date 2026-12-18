@@ -410,7 +410,7 @@
          (p/catch (fn [e]
                     (js/console.error "Error while restoring repos: " e)))
          (p/finally (fn []
-                      (state/set-db-restoring! false))))))
+                      (state/set-db-restoring! false)))))))
 
    (db/run-batch-txs!)
    (file/<ratelimit-file-writes!)
@@ -419,7 +419,7 @@
    (when config/dev?
      (enable-datalog-console))
    (persist-var/load-vars)
-   (js/setTimeout instrument! (* 60 1000)))))
+   (js/setTimeout instrument! (* 60 1000))))
 
 (defn stop! []
   (prn "stop!"))
