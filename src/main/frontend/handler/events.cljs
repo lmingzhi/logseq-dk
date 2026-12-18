@@ -131,7 +131,15 @@
 (defmethod handle :graph/added [[_ repo {:keys [empty-graph?]}]]
   (db/set-key-value repo :ast/version db-schema/ast-version)
   (search-handler/rebuild-indices!)
-  (db/persist! repo)
+  (when (and (not (util/electron?))
+             (not (mobile-util/native-platform?))
+             (not config/publishing?))
+    (-> (p/let [_ (db/persist! repo)
+                ^js r (js/fetch "/api/version")
+                ^js d (.json r)]
+          (when-let [rev (.-graph_rev d)]
+            (.setItem js/localStorage "logseq-remote-graph-rev-v2" rev)))
+        (p/catch (fn [e] (js/console.error "Remote graph rev marker failed:" e)))))
   (plugin-handler/hook-plugin-app :graph-after-indexed {:repo repo :empty-graph? empty-graph?})
   (when (state/setups-picker?)
     (if empty-graph?

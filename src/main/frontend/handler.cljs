@@ -255,7 +255,7 @@
                                           (p/then (fn [^js r] (.json r)))
                                           (p/then (fn [^js d] (.-graph_rev d)))
                                           (p/catch (fn [_] nil)))
-                           local-rev (js/localStorage.getItem "logseq-remote-graph-rev")
+                           local-rev (js/localStorage.getItem "logseq-remote-graph-rev-v2")
                            db-ok? (and (seq (db/get-files "logseq_local_graph"))
                                        (not (string/blank? (or (db/get-file "logseq_local_graph" "logseq/config.edn") ""))))
                            stale? (and remote-rev (not= remote-rev local-rev))]
@@ -263,10 +263,7 @@
                                 (not (state/unlinked-dir? "graph")))
                        (web-nfs/ls-dir-files-with-path!
                         "graph"
-                        {:ok-handler (fn []
-                                       (when remote-rev
-                                         (.setItem js/localStorage "logseq-remote-graph-rev" remote-rev))
-                                       (shortcut/refresh!))}))))]
+                        {:ok-handler (fn [] (shortcut/refresh!))}))))]
          (when (mobile-util/native-platform?)
            (state/restore-mobile-theme!)))
        (p/catch (fn [e]
