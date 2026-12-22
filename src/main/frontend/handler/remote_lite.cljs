@@ -43,6 +43,13 @@
   [name]
   (util/page-name-sanity-lc name))
 
+(defn- journal-page-key
+  [stem]
+  (try
+    (:block/name (block/page-name->map stem true true))
+    (catch :default _
+      nil)))
+
 (defn- build-index
   [paths]
   (let [path-set (set paths)
@@ -50,8 +57,13 @@
         (reduce
          (fn [acc path]
            (cond
+             (string/starts-with? path "journals/")
+             (if-let [s (stem path)]
+               (if-let [k (or (journal-page-key s) (page-key s))]
+                 (assoc acc k path)
+                 acc)
+               acc)
              (or (string/starts-with? path "pages/")
-                 (string/starts-with? path "journals/")
                  (string/starts-with? path "whiteboards/"))
              (if-let [s (stem path)]
                (assoc acc (page-key s) path)
@@ -66,6 +78,7 @@
      :loading {}
      :loaded-order []
      :pinned #{}
+     :view-pinned #{}
      :max-loaded max-loaded-pages}))
 
 (defn init-index!
@@ -99,7 +112,11 @@
   (when-let [idx @*index]
     (let [order (:loaded-order idx)
           limit (or (:max-loaded idx) max-loaded-pages)
-          protected (conj (or (:pinned idx) #{}) (current-route-path))]
+          protected (into #{}
+                          (remove nil?)
+                          (concat (:pinned idx)
+                                  (:view-pinned idx)
+                                  [(current-route-path)]))]
       (when (> (count order) limit)
         (let [n-drop (- (count order) limit)
               drop (vec (take n-drop (remove protected order)))
@@ -184,6 +201,23 @@
             (swap! *index assoc-in [:loading path] pr)
             pr))))))
 
+(defn clear-view-pinned!
+  []
+  (when @*index
+    (swap! *index assoc :view-pinned #{})))
+
+(defn load-journal!
+  [name]
+  (when (and (active?) name)
+    (let [repo (state/get-current-repo)
+          route-name (get-in (state/get-route-match) [:data :name])]
+      (when (contains? #{:home :all-journals} route-name)
+        (when-let [path (path-for-page name)]
+          (swap! *index update :view-pinned
+                 (fn [pinned]
+                   (conj (or pinned #{}) path)))
+          (load-path! repo path))))))
+
 (defn load-backlinks!
   [repo name]
   (when (and (active?) repo name)
@@ -202,6 +236,8 @@
     (let [repo (state/get-current-repo)
           route-name (get-in route [:data :name])
           name (get-in route [:path-params :name])]
+      (when-not (contains? #{:home :all-journals} route-name)
+        (clear-view-pinned!))
       (when (and repo name (contains? #{:page :whiteboard} route-name))
         (when-let [path (path-for-page name)]
           (load-path! repo path)
@@ -247,29 +283,43 @@
          vals
          vec)))
 
+(defn- warn-orphan-journal-stubs!
+  []
+  (when-let [idx @*index]
+    (let [orphans (->> (:stubs idx)
+                       (filter :block/journal?)
+                       (map :block/name)
+                       (remove #(get-in idx [:page->path (page-key %)])))]
+      (when (seq orphans)
+        (js/console.warn "remote-lite orphan journal stubs:"
+                         (clj->js (vec orphans)))))))
+
 (defn start!
   [repo]
   (p/let [^js resp (js/fetch "/api/fs/readdir?dir=graph")
           data (when (.-ok resp) (.json resp))
           paths (vec (or (gobj/get data "paths") []))]
-    (init-index! paths)
     (reset! *backlinks-fetched #{})
     (reset! *global-graph nil)
     (reset! *global-graph-loading false)
     (set! (.-__logseqRemoteLite js/window) true)
     (set! (.-__logseqRemoteIndexFast js/window) true)
-    (let [bootstrap (bootstrap-paths @*index)]
-      (swap! *index assoc :pinned (set bootstrap))
-      (p/let [_ (db/start-db-conn! repo)
-              _ (state/set-current-repo! repo)
-              config-content (p/let [content (fetch-file "logseq/config.edn")]
-                               (when-let [set-config-fn @*set-config-fn]
-                                 (set-config-fn repo content))
-                               content)
-              _ (p/let [stubs (page-stubs paths)]
-                  (when (seq stubs)
-                    (db/transact! repo stubs)))
-              files (p/all
+    (p/let [_ (db/start-db-conn! repo)
+            _ (state/set-current-repo! repo)
+            config-content (p/let [content (fetch-file "logseq/config.edn")]
+                             (when-let [set-config-fn @*set-config-fn]
+                               (set-config-fn repo content))
+                             content)
+            _ (init-index! paths)
+            stubs (page-stubs paths)
+            bootstrap (bootstrap-paths @*index)]
+      (swap! *index assoc
+             :pinned (set bootstrap)
+             :stubs stubs)
+      (warn-orphan-journal-stubs!)
+      (when (seq stubs)
+        (db/transact! repo stubs))
+      (p/let [files (p/all
                      (map (fn [path]
                             (if (= path "logseq/config.edn")
                               (p/resolved {:file/path path

@@ -8,6 +8,7 @@
             [frontend.db-mixins :as db-mixins]
             [frontend.db.model :as model]
             [frontend.handler.page :as page-handler]
+            [frontend.handler.remote-lite :as remote-lite]
             [frontend.state :as state]
             [logseq.graph-parser.util :as gp-util]
             [frontend.ui :as ui]
@@ -22,6 +23,15 @@
   [repo page]
   (when-let [page-e (db/pull [:block/name (util/page-name-sanity-lc page)])]
     (page/page-blocks-cp repo page-e {})))
+
+(rum/defc journal-blocks-cp
+  [repo page]
+  (rum/use-effect!
+   (fn []
+     (remote-lite/load-journal! page)
+     nil)
+   [page])
+  (blocks-cp repo page))
 
 (rum/defc journal-cp < rum/reactive
   [title]
@@ -56,9 +66,9 @@
         (gp-util/capitalize-all title)]]
 
       (if today?
-        (blocks-cp repo page)
+        (journal-blocks-cp repo page)
         (ui/lazy-visible
-         (fn [] (blocks-cp repo page))
+         (fn [] (journal-blocks-cp repo page))
          {:debug-id (str "journal-blocks " page)}))
 
       {})
