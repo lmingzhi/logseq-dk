@@ -249,6 +249,69 @@ func TestStaticServesIndex(t *testing.T) {
 	}
 }
 
+func TestStaticCacheControl(t *testing.T) {
+	s, _ := newTestServer(t, false)
+	if err := os.MkdirAll(filepath.Join(s.staticDir, "js"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.staticDir, "js", "main.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"/", "/index.html", "/some/spa/route", "/js/main.js"} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("static %s -> %d", u, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("static %s Cache-Control=%q, want no-cache", u, got)
+		}
+	}
+	for _, u := range []string{"/", "/js/main.js"} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, u, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HEAD static %s -> %d", u, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("HEAD static %s Cache-Control=%q, want no-cache", u, got)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("HEAD static %s returned body len=%d", u, rec.Body.Len())
+		}
+	}
+	st, err := os.Stat(filepath.Join(s.staticDir, "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("If-Modified-Since", st.ModTime().UTC().Format(http.TimeFormat))
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional static expected 304 got %d", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("304 static Cache-Control=%q, want no-cache", got)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("304 static returned body len=%d", rec.Body.Len())
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if got := rec.Header().Get("Cache-Control"); got != "" {
+		t.Fatalf("api health Cache-Control changed to %q", got)
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/files/assets/pic.png", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("files asset -> %d", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, max-age=3600" {
+		t.Fatalf("files asset Cache-Control=%q, want existing private, max-age=3600", got)
+	}
+}
+
 func TestWriteAllowsSensitivePathRejected(t *testing.T) {
 	s, _ := newTestServer(t, true)
 	body := bytes.NewBufferString(`{"path":"1Password.opvault/hack.md","content":"x"}`)

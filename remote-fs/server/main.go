@@ -987,6 +987,7 @@ func (s *server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if ct := mime.TypeByExtension(filepath.Ext(fp)); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, filepath.Base(fp), st.ModTime(), f)
 }
 
