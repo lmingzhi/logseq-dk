@@ -22,7 +22,7 @@
 (defonce *search-load-seq (atom 0))
 (defonce *search-cache (atom {}))
 (defonce max-loaded-pages 60)
-(def ^:private search-debounce-ms 3000)
+(def ^:private search-debounce-ms 1500)
 (def ^:private search-timeout-ms 3000)
 (def ^:private search-cache-ttl-ms 60000)
 (def ^:private max-search-cache 64)
