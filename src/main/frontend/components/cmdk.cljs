@@ -1205,13 +1205,27 @@
                                     (vreset! *last-touch-y (.-clientY t))))
              ^js on-touch-move (fn [e]
                                  (let [target (.-target e)
-                                       ^js list (when (and target (.-closest target))
-                                                  (.closest target ".cp__cmdk__results"))
+                                       has-closest? (and target (.-closest target))
+                                       ^js list (js/document.querySelector ".cp__cmdk__results")
+                                       in-list? (and list has-closest? (.closest target ".cp__cmdk__results"))
+                                       in-search? (and has-closest? (.closest target ".cp__cmdk__modal"))
                                        y (when (and (.-touches e) (> (.-length (.-touches e)) 0))
                                            (.-clientY (aget (.-touches e) 0)))
-                                       allow-list? (boolean list)]
+                                       prev @*last-touch-y
+                                       dy (if (and y prev) (- y prev) 0)]
                                    (when y (vreset! *last-touch-y y))
-                                   (when-not allow-list?
+                                   (cond
+                                     in-list?
+                                     nil ;; native scrolling of results list
+
+                                     (and in-search? list y prev)
+                                     (do
+                                       ;; forward swipes started on the search header/input/hints to the results list
+                                       (set! (.-scrollTop list) (- (.-scrollTop list) dy))
+                                       (when (.-cancelable e)
+                                         (.preventDefault e)))
+
+                                     :else
                                      (when (.-cancelable e)
                                        (.preventDefault e)))))
              main-el (js/document.querySelector "#main-content-container")

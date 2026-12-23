@@ -6,6 +6,9 @@
 }
 
 .cp__cmdk__results {
+  overflow-y: auto;
+  max-height: 65vh;
+  max-height: 65dvh;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
