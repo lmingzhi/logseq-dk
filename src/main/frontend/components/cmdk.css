@@ -17,6 +17,13 @@ html.is-search-modal-open body {
   overscroll-behavior: none;
 }
 
+html.is-search-modal-open body {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+
 html.is-search-modal-open #main-content,
 html.is-search-modal-open #main-content-container {
   overflow: hidden !important;

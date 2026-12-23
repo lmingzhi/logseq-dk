@@ -579,6 +579,27 @@
                                                  redirect-page-name)
                           redirect-page-name (string/lower-case redirect-page-name)]
                       (open-page-ref-once! e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?))))
+      :on-touch-start (fn [e]
+                        (let [touches (.-touches e)]
+                          (when (and touches (> (.-length touches) 0))
+                            (let [t (aget touches 0)
+                                  ^js el (.-currentTarget e)]
+                              (aset el "__lsTouchStart" #js {:x (.-clientX t) :y (.-clientY t)})))))
+      :on-touch-end (fn [e]
+                      (let [^js el (.-currentTarget e)
+                            start (aget el "__lsTouchStart")
+                            changed (.-changedTouches e)]
+                        (aset el "__lsTouchStart" nil)
+                        (when (and start changed (> (.-length changed) 0))
+                          (let [t (aget changed 0)
+                                dx (- (.-clientX t) (gobj/get start "x"))
+                                dy (- (.-clientY t) (gobj/get start "y"))]
+                            (when (< (js/Math.hypot dx dy) 12)
+                              (let [redirect-page-name (or (and (nil? page-entity)
+                                                                (date/journal-title->custom-format page-name))
+                                                           redirect-page-name)
+                                    redirect-page-name (string/lower-case redirect-page-name)]
+                                (open-page-ref-once! e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?)))))))
       :on-key-up (fn [e] (when (and e (= (.-key e) "Enter"))
                            (open-page-ref e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?)))}
 
