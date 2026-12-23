@@ -9,6 +9,7 @@
    [frontend.handler.command-palette :as cp-handler]
    [frontend.handler.editor :as editor-handler]
    [frontend.handler.page :as page-handler]
+   [frontend.handler.remote-lite :as remote-lite]
    [frontend.handler.route :as route-handler]
    [frontend.handler.whiteboard :as whiteboard-handler]
    [frontend.modules.shortcut.core :as shortcut]
@@ -277,38 +278,45 @@
         !results (::results state)
         repo (state/get-current-repo)
         current-page (page-util/get-current-page-id)
-        opts {:limit 100}]
-    (swap! !results assoc-in [group :status] :loading)
-    (swap! !results assoc-in [:current-page :status] :loading)
-    (p/let [blocks (search/block-search repo @!input opts)
-            blocks (remove nil? blocks)
-            blocks (if (empty? blocks)
-                     (search/page-content-search repo @!input opts)
-                     blocks)
-            items (->>
-                   (map (fn [item]
-                          (let [id (if (uuid? (:block/uuid item))
-                                     (:block/uuid item)
-                                     (uuid (:block/uuid item)))
-                                block (db/entity [:block/uuid id])
-                                snippet (some-> (:block/snippet item)
-                                                (highlight-page-content-query @!input))]
-                            (when block
-                              (cond->
-                               {:icon "block"
-                                :icon-theme :gray
-                                :text (or snippet (:block/content block))
-                                :header (block/breadcrumb {:search? true} repo id {})
-                                :current-page? (some-> block :block/page #{current-page})
-                                :source-block {:block/uuid (str (:block/uuid block))}}
-                                (:block/name block)
-                                (assoc :source-page (:block/name block)
-                                       :cross-blocks? true))))) blocks)
-                   (remove nil?))
-            items-on-other-pages (remove :current-page? items)
-            items-on-current-page (filter :current-page? items)]
-      (swap! !results update group         merge {:status :success :items items-on-other-pages})
-      (swap! !results update :current-page merge {:status :success :items items-on-current-page}))))
+        opts {:limit 100}
+        q @!input]
+    (when-not (string/blank? q)
+      (swap! !results assoc-in [group :status] :loading)
+      (swap! !results assoc-in [:current-page :status] :loading)
+      (p/let [remote (when (remote-lite/active?)
+                       (remote-lite/load-search-matches! q))]
+        (when (and (not= remote remote-lite/stale-result)
+                   (= q @!input))
+          (p/let [blocks (search/block-search repo q opts)
+                  blocks (remove nil? blocks)
+                  blocks (if (empty? blocks)
+                           (search/page-content-search repo q opts)
+                           blocks)
+                  items (->>
+                         (map (fn [item]
+                                (let [id (if (uuid? (:block/uuid item))
+                                           (:block/uuid item)
+                                           (uuid (:block/uuid item)))
+                                      block (db/entity [:block/uuid id])
+                                      snippet (some-> (:block/snippet item)
+                                                      (highlight-page-content-query q))]
+                                  (when block
+                                    (cond->
+                                     {:icon "block"
+                                      :icon-theme :gray
+                                      :text (or snippet (:block/content block))
+                                      :header (block/breadcrumb {:search? true} repo id {})
+                                      :current-page? (some-> block :block/page #{current-page})
+                                      :source-block {:block/uuid (str (:block/uuid block))}}
+                                      (:block/name block)
+                                      (assoc :source-page (:block/name block)
+                                             :cross-blocks? true))))) blocks)
+                         (remove nil?))
+                  items-on-other-pages (remove :current-page? items)
+                  items-on-current-page (filter :current-page? items)]
+            (when (= q @!input)
+              (swap! !results update group         merge {:status :success :items items-on-other-pages})
+              (swap! !results update :current-page merge {:status :success :items items-on-current-page}))))))))
 
 (defmethod load-results :files [group state]
   (let [!input (::input state)
@@ -657,6 +665,8 @@
          !load-results-throttled (::load-results-throttled state)]
      ;; update the input value in the UI
      (reset! !input input)
+     (when (string/blank? input)
+       (remote-lite/clear-search!))
 
      (reset! (::input-changed? state) true)
 
@@ -901,6 +911,7 @@
                                (atom nil))
                     ::input (atom (or (:initial-input opts) "")))))
    :will-unmount (fn [state]
+                   (remote-lite/clear-search!)
                    (state/set-state! :search/mode nil)
                    state)}
   (mixins/event-mixin

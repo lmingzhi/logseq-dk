@@ -123,13 +123,14 @@
 #?(:cljs
    (do
      (defn- mobile*?
-       "Triggering condition: Mobile phones
-        *** Warning!!! ***
-        For UX logic only! Don't use for FS logic
-        iPad / Android Pad doesn't trigger!"
+       "Triggering condition: native mobile app only (Capacitor).
+        Browsers (including mobile UAs) always use the single desktop mode
+        with responsive layout. Native iOS/Android preserves the prior UA result."
        []
        (when-not node-test?
-         (safe-re-find #"Mobi" js/navigator.userAgent)))
+         (if (mobile-util/native-platform?)
+           (safe-re-find #"Mobi" js/navigator.userAgent)
+           false)))
      (def mobile? (memoize mobile*?))))
 
 #?(:cljs

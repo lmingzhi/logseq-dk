@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -450,6 +451,129 @@ func TestReaddirReturnsRecursiveMarkupPaths(t *testing.T) {
 	for _, p := range resp.Paths {
 		if strings.Contains(p, "1Password") || strings.HasSuffix(p, "ignored.txt") {
 			t.Fatalf("unexpected path %q", p)
+		}
+	}
+}
+
+func writeTestGraphFile(t *testing.T, graph, rel, content string) {
+	t.Helper()
+	p := filepath.Join(graph, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func searchPaths(t *testing.T, s *server, query string) []string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/fs/search-files?"+query, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("query %q status=%d body=%s", query, rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	return resp.Paths
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSearchFilesRankingContentOnlyAndDefaultCompatibility(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	writeTestGraphFile(t, graph, "pages/aaa-gemini-double.md", "uses gemini in body")
+	writeTestGraphFile(t, graph, "pages/gemini-path-only.md", "no keyword here")
+	writeTestGraphFile(t, graph, "pages/content-only.md", "mentions Gemini inside")
+	writeTestGraphFile(t, graph, "pages/unrelated.md", "nothing")
+
+	if got := searchPaths(t, s, "q=gemini"); !equalStrings(got, []string{
+		"pages/aaa-gemini-double.md", "pages/gemini-path-only.md", "pages/content-only.md",
+	}) {
+		t.Fatalf("default ranking changed: %#v", got)
+	}
+	// score=3 (path+content) must rank before score=1 (content only);
+	// content_only filters the score=2 path-only hit without changing ordering.
+	if got := searchPaths(t, s, "q=gemini&content_only=1"); !equalStrings(got, []string{
+		"pages/aaa-gemini-double.md", "pages/content-only.md",
+	}) {
+		t.Fatalf("content_only ranking/filtering mismatch: %#v", got)
+	}
+	if got := searchPaths(t, s, "q=GEMINI"); !equalStrings(got, []string{
+		"pages/aaa-gemini-double.md", "pages/gemini-path-only.md", "pages/content-only.md",
+	}) {
+		t.Fatalf("case-insensitive search mismatch: %#v", got)
+	}
+	writeTestGraphFile(t, graph, "pages/中文笔记.md", "包含 关键词 内容")
+	if got := searchPaths(t, s, "q=%E4%B8%AD%E6%96%87"); !equalStrings(got, []string{"pages/中文笔记.md"}) {
+		t.Fatalf("chinese path search mismatch: %#v", got)
+	}
+	if got := searchPaths(t, s, "q=%E5%85%B3%E9%94%AE%E8%AF%8D"); !equalStrings(got, []string{"pages/中文笔记.md"}) {
+		t.Fatalf("chinese content search mismatch: %#v", got)
+	}
+	if got := searchPaths(t, s, "q="); len(got) != 0 {
+		t.Fatalf("empty q should return no paths: %#v", got)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/fs/search-files?q=gemini", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST search-files expected 405 got %d", rec.Code)
+	}
+}
+
+func TestSearchFilesContentOnlyNotStarvedByTitleHits(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	for i := 0; i < 25; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/gemini-title-%02d.md", i), "title only body")
+	}
+	writeTestGraphFile(t, graph, "pages/body-hit.md", "this body mentions gemini")
+
+	defaultPaths := searchPaths(t, s, "q=gemini")
+	if len(defaultPaths) != 20 {
+		t.Fatalf("default search should keep 20-limit compatibility, got %d", len(defaultPaths))
+	}
+	for _, p := range defaultPaths {
+		if p == "pages/body-hit.md" {
+			t.Fatalf("expected default 20 path-hit cut to exclude content hit, got %#v", defaultPaths)
+		}
+	}
+	contentPaths := searchPaths(t, s, "q=gemini&content_only=1")
+	if !equalStrings(contentPaths, []string{"pages/body-hit.md"}) {
+		t.Fatalf("content_only must return content hit despite >=20 title hits: %#v", contentPaths)
+	}
+}
+
+func TestSearchFilesLimitCapAndFallback(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	for i := 0; i < 60; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/needle-%02d.md", i), "body")
+	}
+	if got := searchPaths(t, s, "q=needle"); len(got) != 20 {
+		t.Fatalf("default limit expected 20 got %d", len(got))
+	}
+	if got := searchPaths(t, s, "q=needle&limit=5"); len(got) != 5 {
+		t.Fatalf("limit=5 expected 5 got %d", len(got))
+	}
+	if got := searchPaths(t, s, "q=needle&limit=999"); len(got) != 50 {
+		t.Fatalf("limit=999 must be capped at 50 got %d", len(got))
+	}
+	for _, raw := range []string{"abc", "0", "-1"} {
+		if got := searchPaths(t, s, "q=needle&limit="+raw); len(got) != 20 {
+			t.Fatalf("invalid limit=%s should fall back to 20 got %d", raw, len(got))
 		}
 	}
 }

@@ -704,7 +704,7 @@
                                               [(:db/id (db/pull [:block/name page])) :page])]
                      (state/sidebar-add-block! current-repo db-id block-type)))
                  (reset! sidebar-inited? true))))
-           (when (state/mobile?)
+           (when (and (state/mobile?) (mobile-util/native-platform?))
              (state/set-state! :mobile/show-tabbar? true))
            state)}
   []
@@ -992,6 +992,6 @@
                                     :nfs-granted? granted?
                                     :db-restoring? db-restoring?})
       [:a#download.hidden]
-      (when (and (not config/mobile?)
+      (when (and (not (config/mobile?))
                  (not config/publishing?))
         (help-button))])))

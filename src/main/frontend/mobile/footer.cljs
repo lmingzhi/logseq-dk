@@ -50,7 +50,8 @@
 
 (rum/defc footer < rum/reactive
   []
-  (when (and (#{:page :home} (state/sub [:route-match :data :name]))
+  (when (and (mobile-util/native-platform?)
+             (#{:page :home} (state/sub [:route-match :data :name]))
              (not (state/sub :editor/editing?))
              (state/sub :mobile/show-tabbar?)
              (state/get-current-repo))

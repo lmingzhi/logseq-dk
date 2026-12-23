@@ -107,6 +107,8 @@
    (let [m {:search/result nil
             :search/q ""}]
      (swap! state/state merge m)
+     (when (remote-lite/active?)
+       (remote-lite/clear-search!))
      (when config/lsp-enabled? (state/reset-plugin-search-engines)))
    (when (and clear-search-mode? (not= (state/get-search-mode) :graph))
      (state/set-search-mode! :global))))

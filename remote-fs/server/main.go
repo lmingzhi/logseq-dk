@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -407,16 +408,35 @@ func (s *server) handleIndexSnapshot(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "00-main.db", st.ModTime(), f)
 }
 
+func parseSearchLimit(raw string) int {
+	const defaultLimit = 20
+	const maxLimit = 50
+	if raw == "" {
+		return defaultLimit
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return defaultLimit
+	}
+	if n > maxLimit {
+		return maxLimit
+	}
+	return n
+}
+
 func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	query := r.URL.Query()
+	q := strings.ToLower(strings.TrimSpace(query.Get("q")))
 	if q == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"paths": []string{}})
 		return
 	}
+	contentOnly := query.Get("content_only") == "1"
+	limit := parseSearchLimit(query.Get("limit"))
 	entries, err := s.walkFiles()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to list graph")
@@ -428,11 +448,16 @@ func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	hits := make([]hit, 0, 32)
 	for _, e := range entries {
+		pathHit := strings.Contains(strings.ToLower(e.Path), q)
+		contentHit := strings.Contains(strings.ToLower(e.Content), q)
+		if contentOnly && !contentHit {
+			continue
+		}
 		score := 0
-		if strings.Contains(strings.ToLower(e.Path), q) {
+		if pathHit {
 			score += 2
 		}
-		if strings.Contains(strings.ToLower(e.Content), q) {
+		if contentHit {
 			score++
 		}
 		if score > 0 {
@@ -445,7 +470,6 @@ func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		return hits[i].path < hits[j].path
 	})
-	limit := 20
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}

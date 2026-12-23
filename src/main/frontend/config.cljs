@@ -167,15 +167,11 @@
   (when-let [s (and (string? s) (util/get-file-ext s))]
     (extname-of-supported? s [image-formats])))
 
-(def mobile?
-  "Triggering condition: Mobile phones
-   *** Warning!!! ***
-   For UX logic only! Don't use for FS logic
-   iPad / Android Pad doesn't trigger!
-
-   Same as config/mobile?"
-  (when-not util/node-test?
-    (util/safe-re-find #"Mobi" js/navigator.userAgent)))
+(defn mobile?
+  "Triggering condition: native mobile app only (Capacitor).
+   Browsers always use the desktop responsive layout (same as util/mobile?)."
+  []
+  (util/mobile?))
 
 ;; TODO: protocol design for future formats support
 
