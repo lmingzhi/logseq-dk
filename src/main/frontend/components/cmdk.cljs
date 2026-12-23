@@ -1209,22 +1209,20 @@
                                                   (.closest target ".cp__cmdk__results"))
                                        y (when (and (.-touches e) (> (.-length (.-touches e)) 0))
                                            (.-clientY (aget (.-touches e) 0)))
-                                       prev @*last-touch-y
-                                       dy (if (and y prev) (- y prev) 0)
-                                       allow-list? (if list
-                                                     (let [top (.-scrollTop list)
-                                                           at-top? (<= top 0)
-                                                           at-bottom? (>= (+ top (.-clientHeight list))
-                                                                          (- (.-scrollHeight list) 1))]
-                                                       (not (or (and at-top? (> dy 0))
-                                                                (and at-bottom? (< dy 0)))))
-                                                     false)]
+                                       allow-list? (boolean list)]
                                    (when y (vreset! *last-touch-y y))
                                    (when-not allow-list?
                                      (when (.-cancelable e)
-                                       (.preventDefault e)))))]
-         (when-let [el (js/document.querySelector "#main-content-container")]
-           (reset! *saved-scroll-top (.-scrollTop el)))
+                                       (.preventDefault e)))))
+             main-el (js/document.querySelector "#main-content-container")
+             ^js on-main-scroll (fn []
+                                  (when main-el
+                                    (let [saved @*saved-scroll-top]
+                                      (when (and (number? saved) (not= (.-scrollTop main-el) saved))
+                                        (set! (.-scrollTop main-el) saved)))))]
+         (when main-el
+           (reset! *saved-scroll-top (.-scrollTop main-el))
+           (.addEventListener main-el "scroll" on-main-scroll))
          (.add (.-classList js/document.documentElement) "is-search-modal-open")
          (.addEventListener js/window "keydown" on-esc)
          (.addEventListener js/document "touchstart" on-touch-start #js {:passive true :capture true})
@@ -1233,11 +1231,13 @@
            (.removeEventListener js/window "keydown" on-esc)
            (.removeEventListener js/document "touchstart" on-touch-start #js {:capture true})
            (.removeEventListener js/document "touchmove" on-touch-move #js {:capture true})
+           (when main-el
+             (.removeEventListener main-el "scroll" on-main-scroll))
            (.remove (.-classList js/document.documentElement) "is-search-modal-open")
-           (when-let [el (js/document.querySelector "#main-content-container")]
+           (when main-el
              (let [saved @*saved-scroll-top]
-               (when (and (number? saved) (not= (.-scrollTop el) saved))
-                 (set! (.-scrollTop el) saved)))))))
+               (when (and (number? saved) (not= (.-scrollTop main-el) saved))
+                 (set! (.-scrollTop main-el) saved)))))))
      [])
     [:div {:class "cp__cmdk__modal rounded-lg w-[90dvw] max-w-4xl relative"}
      (cmdk props)]))
