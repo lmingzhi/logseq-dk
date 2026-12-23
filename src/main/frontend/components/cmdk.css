@@ -15,6 +15,10 @@
   touch-action: pan-y;
 }
 
+html.is-search-modal-open.is-search-chrome-ios .cp__cmdk__results {
+  touch-action: none;
+}
+
 html.is-search-modal-open,
 html.is-search-modal-open body {
   overflow: hidden !important;

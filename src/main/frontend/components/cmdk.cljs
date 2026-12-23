@@ -1198,6 +1198,10 @@
        (let [on-esc (fn [e]
                       (when (= "Escape" (.-key e))
                         (state/close-modal!)))
+             ua (string/lower-case (str (.-userAgent js/navigator)))
+             chrome-ios? (or (string/includes? ua "crios")
+                             (string/includes? ua "fxios")
+                             (string/includes? ua "edgios"))
              *last-touch-y (volatile! nil)
              *touch-in-list? (volatile! false)
              *touch-in-search? (volatile! false)
@@ -1234,7 +1238,14 @@
                                    (when y (vreset! *last-touch-y y))
                                    (cond
                                      in-list?
-                                     nil ;; native scrolling of results list
+                                     (when chrome-ios?
+                                       ;; iPhone Chrome / WKWebView in-app browsers do not natively
+                                       ;; scroll the nested results list while body is fixed: drive
+                                       ;; scrollTop manually for them; Safari/Android keep native.
+                                       (when list
+                                         (set! (.-scrollTop list) (- (.-scrollTop list) dy)))
+                                       (when (.-cancelable e)
+                                         (.preventDefault e)))
 
                                      (and in-search? list y prev)
                                      (do
@@ -1256,6 +1267,8 @@
            (reset! *saved-scroll-top (.-scrollTop main-el))
            (.addEventListener main-el "scroll" on-main-scroll))
          (.add (.-classList js/document.documentElement) "is-search-modal-open")
+         (when chrome-ios?
+           (.add (.-classList js/document.documentElement) "is-search-chrome-ios"))
          (.addEventListener js/window "keydown" on-esc)
          (.addEventListener js/document "touchstart" on-touch-start #js {:passive true :capture true})
          (.addEventListener js/document "touchmove" on-touch-move #js {:passive false :capture true})
@@ -1266,6 +1279,7 @@
            (when main-el
              (.removeEventListener main-el "scroll" on-main-scroll))
            (.remove (.-classList js/document.documentElement) "is-search-modal-open")
+           (.remove (.-classList js/document.documentElement) "is-search-chrome-ios")
            (when main-el
              (let [saved @*saved-scroll-top]
                (when (and (number? saved) (not= (.-scrollTop main-el) saved))
