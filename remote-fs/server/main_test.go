@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func newTestServer(t *testing.T, allowWrite bool) (*server, string) {
@@ -59,6 +61,7 @@ func newTestServer(t *testing.T, allowWrite bool) (*server, string) {
 		graphRoot:  graph,
 		graphName:  "00-main",
 		allowWrite: allowWrite,
+		stateDir:   filepath.Join(root, "state"),
 	}, graph
 }
 
@@ -575,5 +578,309 @@ func TestSearchFilesLimitCapAndFallback(t *testing.T) {
 		if got := searchPaths(t, s, "q=needle&limit="+raw); len(got) != 20 {
 			t.Fatalf("invalid limit=%s should fall back to 20 got %d", raw, len(got))
 		}
+	}
+}
+
+type searchFilesResponse struct {
+	Paths   []string `json:"paths"`
+	Total   int      `json:"total"`
+	Offset  int      `json:"offset"`
+	Limit   int      `json:"limit"`
+	HasMore bool     `json:"has_more"`
+}
+
+func fetchSearchFiles(t *testing.T, s *server, query string) searchFilesResponse {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/fs/search-files?"+query, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("query %q status=%d body=%s", query, rec.Code, rec.Body.String())
+	}
+	var resp searchFilesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestSearchFilesPaginationContract(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	for i := 0; i < 30; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/item-%02d.md", i), "contains needle body")
+	}
+	full := fetchSearchFiles(t, s, "q=needle&limit=50")
+	if full.Total != 30 || len(full.Paths) != 30 || full.HasMore || full.Offset != 0 || full.Limit != 50 {
+		t.Fatalf("unexpected full page: %+v", full)
+	}
+	defaultPage := fetchSearchFiles(t, s, "q=needle")
+	if len(defaultPage.Paths) != 20 || defaultPage.Total != 30 || !defaultPage.HasMore ||
+		defaultPage.Offset != 0 || defaultPage.Limit != 20 {
+		t.Fatalf("default compatibility mismatch: %+v", defaultPage)
+	}
+
+	var combined []string
+	first := fetchSearchFiles(t, s, "q=needle&limit=10&offset=0")
+	if first.Total != 30 || len(first.Paths) != 10 || !first.HasMore || first.Offset != 0 || first.Limit != 10 {
+		t.Fatalf("offset=0 mismatch: %+v", first)
+	}
+	combined = append(combined, first.Paths...)
+	second := fetchSearchFiles(t, s, "q=needle&limit=10&offset=10")
+	if second.Total != 30 || len(second.Paths) != 10 || !second.HasMore || second.Offset != 10 {
+		t.Fatalf("offset=10 mismatch: %+v", second)
+	}
+	combined = append(combined, second.Paths...)
+	third := fetchSearchFiles(t, s, "q=needle&limit=10&offset=20")
+	if third.Total != 30 || len(third.Paths) != 10 || third.HasMore || third.Offset != 20 {
+		t.Fatalf("offset=20 mismatch: %+v", third)
+	}
+	combined = append(combined, third.Paths...)
+	if !equalStrings(combined, full.Paths) {
+		t.Fatalf("paged concatenation mismatch: %#v vs %#v", combined, full.Paths)
+	}
+
+	tail := fetchSearchFiles(t, s, "q=needle&limit=10&offset=25")
+	if tail.Total != 30 || len(tail.Paths) != 5 || tail.HasMore || tail.Offset != 25 {
+		t.Fatalf("tail page mismatch: %+v", tail)
+	}
+	if !equalStrings(tail.Paths, full.Paths[25:]) {
+		t.Fatalf("tail page content mismatch: %#v", tail.Paths)
+	}
+	atEnd := fetchSearchFiles(t, s, "q=needle&limit=10&offset=30")
+	if atEnd.Total != 30 || len(atEnd.Paths) != 0 || atEnd.HasMore || atEnd.Offset != 30 {
+		t.Fatalf("offset==total mismatch: %+v", atEnd)
+	}
+	beyond := fetchSearchFiles(t, s, "q=needle&limit=10&offset=999")
+	if beyond.Total != 30 || len(beyond.Paths) != 0 || beyond.HasMore || beyond.Offset != 999 {
+		t.Fatalf("offset>total mismatch: %+v", beyond)
+	}
+	for _, raw := range []string{"abc", "-1", ""} {
+		got := fetchSearchFiles(t, s, "q=needle&limit=10&offset="+raw)
+		if got.Offset != 0 || !equalStrings(got.Paths, first.Paths) || got.Total != 30 {
+			t.Fatalf("invalid offset=%q should normalize to 0: %+v", raw, got)
+		}
+	}
+	empty := fetchSearchFiles(t, s, "q=")
+	if len(empty.Paths) != 0 || empty.Total != 0 || empty.HasMore || empty.Offset != 0 {
+		t.Fatalf("empty q mismatch: %+v", empty)
+	}
+	if empty.Paths == nil {
+		t.Fatal("empty q paths must be an array")
+	}
+}
+
+func TestSearchFilesContentOnlyPaginationAndOrdering(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	for i := 0; i < 5; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/gemini-title-%02d.md", i), "title only body")
+	}
+	for i := 0; i < 7; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/body-%02d.md", i), "mentions gemini in content")
+	}
+	writeTestGraphFile(t, graph, "pages/gemini-both.md", "both gemini and path")
+
+	full := fetchSearchFiles(t, s, "q=gemini&content_only=1&limit=50")
+	want := []string{"pages/gemini-both.md"}
+	for i := 0; i < 7; i++ {
+		want = append(want, fmt.Sprintf("pages/body-%02d.md", i))
+	}
+	if full.Total != 8 || !equalStrings(full.Paths, want) {
+		t.Fatalf("content_only ordering/total mismatch: total=%d paths=%#v", full.Total, full.Paths)
+	}
+	var combined []string
+	for offset := 0; offset < 8; offset += 3 {
+		page := fetchSearchFiles(t, s, fmt.Sprintf("q=gemini&content_only=1&limit=3&offset=%d", offset))
+		if page.Total != 8 || page.Offset != offset || page.Limit != 3 {
+			t.Fatalf("content_only page meta mismatch at %d: %+v", offset, page)
+		}
+		expectedLen := 3
+		if offset+3 > 8 {
+			expectedLen = 8 - offset
+		}
+		if len(page.Paths) != expectedLen {
+			t.Fatalf("content_only page length at %d expected %d got %d", offset, expectedLen, len(page.Paths))
+		}
+		if page.HasMore != (offset+len(page.Paths) < 8) {
+			t.Fatalf("content_only has_more mismatch at %d: %+v", offset, page)
+		}
+		combined = append(combined, page.Paths...)
+	}
+	if !equalStrings(combined, want) {
+		t.Fatalf("content_only paged concat mismatch: %#v", combined)
+	}
+	defaultFull := fetchSearchFiles(t, s, "q=gemini&limit=50")
+	if defaultFull.Total != 13 || len(defaultFull.Paths) != 13 {
+		t.Fatalf("default total should include title hits: %+v", defaultFull)
+	}
+}
+
+func TestSearchFilesCacheConsistencyEvictionAndExpiry(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	for i := 0; i < 12; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/cache-%02d.md", i), "shared cache token")
+	}
+	first := fetchSearchFiles(t, s, "q=cache&limit=5&offset=0")
+	second := fetchSearchFiles(t, s, "q=cache&limit=5&offset=5")
+	again := fetchSearchFiles(t, s, "q=cache&limit=5&offset=0")
+	if !equalStrings(first.Paths, again.Paths) {
+		t.Fatalf("cached repeat page mismatch: %#v vs %#v", first.Paths, again.Paths)
+	}
+	if second.Total != 12 || len(second.Paths) != 5 {
+		t.Fatalf("second page mismatch: %+v", second)
+	}
+	s.searchMu.Lock()
+	cachedQ := len(s.searchCache)
+	s.searchMu.Unlock()
+	if cachedQ != 1 {
+		t.Fatalf("expected 1 cache entry for same q, got %d", cachedQ)
+	}
+
+	// 9 distinct queries must evict the oldest (limit 8)
+	for i := 0; i < 9; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/q%02d-token.md", i), "token")
+		fetchSearchFiles(t, s, fmt.Sprintf("q=q%02d&limit=5&offset=0", i))
+	}
+	s.searchMu.Lock()
+	cacheSize := len(s.searchCache)
+	_, hasOldest := s.searchCache["q00"]
+	_, hasSecond := s.searchCache["q01"]
+	_, hasNewest := s.searchCache["q08"]
+	s.searchMu.Unlock()
+	if cacheSize != 8 || hasOldest || !hasSecond || !hasNewest {
+		t.Fatalf("cache eviction wrong: size=%d oldest=%v second=%v newest=%v", cacheSize, hasOldest, hasSecond, hasNewest)
+	}
+	// After eviction, q0 re-scans and stays consistent.
+	afterEvict := fetchSearchFiles(t, s, "q=q00&limit=5&offset=0")
+	if afterEvict.Total != 1 || !equalStrings(afterEvict.Paths, []string{"pages/q00-token.md"}) {
+		t.Fatalf("re-scan after eviction mismatch: %+v", afterEvict)
+	}
+
+	// TTL expiry: force stale timestamp, add a new match, expect fresh scan.
+	s.searchMu.Lock()
+	entry := s.searchCache["q00"]
+	entry.ts = time.Now().Add(-searchCacheTTL - time.Second)
+	s.searchCache["q00"] = entry
+	s.searchMu.Unlock()
+	writeTestGraphFile(t, graph, "pages/q00-token-extra.md", "token")
+	expired := fetchSearchFiles(t, s, "q=q00&limit=5&offset=0")
+	if expired.Total != 2 || len(expired.Paths) != 2 {
+		t.Fatalf("expired cache should re-scan and see new file: %+v", expired)
+	}
+}
+
+func TestSearchFilesConcurrentCache(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	for i := 0; i < 20; i++ {
+		writeTestGraphFile(t, graph, fmt.Sprintf("pages/concurrent-%02d.md", i), "concurrent needle")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				rec := httptest.NewRecorder()
+				offset := (i + j) % 4 * 5
+				s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+					fmt.Sprintf("/api/fs/search-files?q=concurrent&limit=5&offset=%d", offset), nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("concurrent request status=%d", rec.Code)
+					return
+				}
+				var resp searchFilesResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Errorf("concurrent decode: %v", err)
+					return
+				}
+				if resp.Total != 20 || len(resp.Paths) != 5 {
+					t.Errorf("concurrent page mismatch: %+v", resp)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestUserStateRoundTripValidationAndReadOnlyBoundary(t *testing.T) {
+	s, graph := newTestServer(t, false)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user-state", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial GET status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var st userState
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Favorites == nil || len(st.Favorites) != 0 || st.RecentPages == nil || st.RecentSearches == nil {
+		t.Fatalf("initial state must be empty arrays: %+v", st)
+	}
+
+	payload := `{"favorites":["logseq-web"],"recent_pages":["logseq-web","2026-12-20"],"recent_searches":["Gemini"]}`
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user-state", strings.NewReader(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST user-state status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user-state", nil))
+	st = userState{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !equalStrings(st.Favorites, []string{"logseq-web"}) ||
+		!equalStrings(st.RecentPages, []string{"logseq-web", "2026-12-20"}) ||
+		!equalStrings(st.RecentSearches, []string{"Gemini"}) {
+		t.Fatalf("user-state roundtrip mismatch: %+v", st)
+	}
+	// state lives outside graph root
+	if _, err := os.Stat(filepath.Join(s.stateDir, "user-state.json")); err != nil {
+		t.Fatalf("expected state file in stateDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(graph, "user-state.json")); !os.IsNotExist(err) {
+		t.Fatalf("user-state must not be written into graph: %v", err)
+	}
+	// graph write endpoint still forbidden while allow-write=false
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/fs/write-file", strings.NewReader(`{"path":"pages/x.md","content":"x"}`))
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("graph write must remain 403 got %d", rec.Code)
+	}
+	// unknown field rejected
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user-state", strings.NewReader(`{"secret":"x"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field expected 400 got %d", rec.Code)
+	}
+	// invalid json rejected
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user-state", strings.NewReader(`{"favorites":"not-array"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid type expected 400 got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user-state", strings.NewReader(`not json`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid json expected 400 got %d", rec.Code)
+	}
+	// oversized payload rejected
+	big := `{"favorites":["` + strings.Repeat("a", maxUserStateBytes) + `"]}`
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user-state", strings.NewReader(big)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized expected 413 got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/user-state", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT expected 405 got %d", rec.Code)
+	}
+	// disabled when stateDir empty
+	s.stateDir = ""
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user-state", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("disabled stateDir expected 404 got %d", rec.Code)
 	}
 }

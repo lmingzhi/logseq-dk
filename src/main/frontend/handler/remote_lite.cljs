@@ -3,6 +3,7 @@
   (:require [clojure.string :as string]
             [frontend.config :as config]
             [frontend.date :as date]
+            [frontend.handler.remote-user-state :as remote-user-state]
             [frontend.db :as db]
             [frontend.format.block :as block]
             [frontend.state :as state]
@@ -18,12 +19,13 @@
 (defonce *global-graph (atom nil))
 (defonce *global-graph-loading (atom false))
 (defonce *search-seq (atom 0))
+(defonce *search-load-seq (atom 0))
 (defonce *search-cache (atom {}))
 (defonce max-loaded-pages 60)
 (def ^:private search-debounce-ms 250)
 (def ^:private search-timeout-ms 3000)
 (def ^:private search-cache-ttl-ms 60000)
-(def ^:private max-search-cache 16)
+(def ^:private max-search-cache 64)
 (def ^:private max-search-paths 12)
 (def timeout-result ::timeout)
 (def stale-result :remote-lite/search-stale)
@@ -225,6 +227,7 @@
 (defn clear-search!
   []
   (swap! *search-seq inc)
+  (swap! *search-load-seq inc)
   (clear-search-pins!))
 
 (defn load-journal!
@@ -324,6 +327,7 @@
     (reset! *global-graph nil)
     (reset! *global-graph-loading false)
     (reset! *search-seq 0)
+    (reset! *search-load-seq 0)
     (reset! *search-cache {})
     (set! (.-__logseqRemoteLite js/window) true)
     (set! (.-__logseqRemoteIndexFast js/window) true)
@@ -334,6 +338,7 @@
                                (set-config-fn repo content))
                              content)
             _ (init-index! paths)
+            _ (remote-user-state/init! repo)
             stubs (page-stubs paths)
             bootstrap (bootstrap-paths @*index)]
       (swap! *index assoc
@@ -400,108 +405,164 @@
   [seq-id]
   (= seq-id @*search-seq))
 
-(defn- cached-search-paths
-  [q]
-  (when-let [{:keys [ts paths]} (get @*search-cache q)]
-    (when (< (- (js/Date.now) ts) search-cache-ttl-ms)
-      paths)))
+(defn- current-search-load?
+  [load-id]
+  (= load-id @*search-load-seq))
 
-(defn- remember-search-paths!
-  [q paths]
+(defn- cached-search-page
+  [q offset]
+  (when-let [{:keys [ts page]} (get @*search-cache [q offset])]
+    (when (< (- (js/Date.now) ts) search-cache-ttl-ms)
+      page)))
+
+(defn- remember-search-page!
+  [q offset page]
   (swap! *search-cache
          (fn [cache]
-           (let [cache (assoc cache q {:ts (js/Date.now) :paths paths})]
+           (let [cache (assoc cache [q offset] {:ts (js/Date.now) :page page})]
              (if (> (count cache) max-search-cache)
-               (->> cache
-                    (sort-by (comp :ts val))
+               (->> (sort-by (comp :ts val) cache)
                     (take-last max-search-cache)
                     (into {}))
                cache)))))
 
-(defn- fetch-search-paths
-  [q]
+(defn- fetch-search-page
+  [q offset]
   (let [url (str "/api/fs/search-files?q=" (js/encodeURIComponent q)
-                 "&content_only=1&limit=" max-search-paths)]
+                 "&content_only=1&limit=" max-search-paths
+                 "&offset=" offset)]
     (p/let [^js resp (js/fetch url)]
       (if (.-ok resp)
         (p/let [data (.json resp)
-                paths (vec (or (gobj/get data "paths") []))]
-          (vec (take max-search-paths paths)))
+                paths (gobj/get data "paths")
+                total (gobj/get data "total")
+                resp-offset (gobj/get data "offset")
+                has-more (gobj/get data "has_more")]
+          (if (and (array? paths)
+                   (number? total)
+                   (number? resp-offset)
+                   (boolean? has-more))
+            {:paths (vec (take max-search-paths paths))
+             :total total
+             :offset resp-offset
+             :limit (or (gobj/get data "limit") max-search-paths)
+             :has-more? has-more}
+            (p/rejected (js/Error. (str "invalid search page response " url)))))
         (p/rejected (js/Error. (str "HTTP " (.-status resp) " " url)))))))
 
-(defn- search-paths-for-query
-  [q seq-id]
-  (if-let [cached (cached-search-paths q)]
+(defn- search-page-for-query
+  [q offset seq-id]
+  (if-let [cached (cached-search-page q offset)]
     (p/resolved cached)
-    (p/let [paths (fetch-search-paths q)]
+    (p/let [page (fetch-search-page q offset)]
       (if-not (current-search-seq? seq-id)
         stale-result
         (do
-          (remember-search-paths! q paths)
-          paths)))))
+          (remember-search-page! q offset page)
+          page)))))
 
-(defn- load-search-paths
-  [repo q seq-id paths]
-  (let [paths (vec (take max-search-paths paths))]
-    (when (seq paths)
-      (swap! *index update :search-pinned
-             (fn [pinned] (into (or pinned #{}) paths))))
-    (p/let [res (p/all (map #(load-path! repo %) paths))]
-      (cond
-        (not (current-search-seq? seq-id))
-        stale-result
-
-        (some false? res)
-        (do
-          (js/console.warn "remote-lite search load incomplete:" q)
-          (clear-search-pins!)
-          :failed)
-
-        :else :ok))))
-
-(defn- search-work
-  [repo q seq-id]
-  (p/let [paths (search-paths-for-query q seq-id)]
-    (if (or (= paths stale-result)
-            (not (current-search-seq? seq-id)))
+(defn- search-page-work
+  [repo q offset seq-id load-id]
+  (p/let [page (search-page-for-query q offset seq-id)]
+    (if (or (= page stale-result)
+            (not (current-search-seq? seq-id))
+            (not (current-search-load? load-id)))
       stale-result
-      (load-search-paths repo q seq-id paths))))
+      (let [paths (vec (take max-search-paths (:paths page)))]
+        (when (seq paths)
+          (swap! *index update :search-pinned
+                 (fn [pinned] (into (or pinned #{}) paths))))
+        (p/let [res (p/all (map #(load-path! repo %) paths))
+                meta {:offset (:offset page)
+                      :next-offset (+ (:offset page) (count paths))
+                      :total (:total page)
+                      :has-more? (:has-more? page)
+                      :paths paths}]
+          (cond
+            (or (not (current-search-seq? seq-id))
+                (not (current-search-load? load-id)))
+            stale-result
+
+            (some false? res)
+            (do
+              (js/console.warn "remote-lite search load partial:" q "offset" offset)
+              (clear-search-pins!)
+              (assoc meta :status :partial))
+
+            :else
+            (assoc meta :status :ok)))))))
+
+(defn- failed-search-page
+  [offset]
+  {:status :failed
+   :offset offset
+   :next-offset offset
+   :total nil
+   :has-more? false
+   :paths []})
+
+(defn load-search-page!
+  "Load one page (up to max-search-paths files) of content matches.
+   offset=0 starts a new query: bumps the query token, clears search pins and
+   debounces 250ms. offset>0 pages the same query: no debounce, keeps the query
+   token and bumps the independent load token. Any response whose tokens expired
+   resolves to stale-result without touching the next query or pins. The 3s
+   timeout covers fetch plus file loading and invalidates late work. A page with
+   one unreadable file still resolves :partial and advances next-offset."
+  [q offset]
+  (let [q (some-> q string/trim)
+        offset (max 0 (int (or offset 0)))]
+    (if (or (not (active?)) (string/blank? q))
+      (p/resolved (failed-search-page offset))
+      (let [repo (state/get-current-repo)
+            first-page? (zero? offset)
+            seq-id (if first-page?
+                     (swap! *search-seq inc)
+                     @*search-seq)
+            load-id (swap! *search-load-seq inc)]
+        (clear-search-pins!)
+        (-> (if first-page?
+              (p/delay search-debounce-ms)
+              (p/resolved nil))
+            (p/then
+             (fn [_]
+               (if (or (not (current-search-seq? seq-id))
+                       (not (current-search-load? load-id)))
+                 stale-result
+                 (p/let [result (js/Promise.race
+                                 #js [(search-page-work repo q offset seq-id load-id)
+                                      (p/delay search-timeout-ms timeout-result)])]
+                   (cond
+                     (or (not (current-search-seq? seq-id))
+                         (not (current-search-load? load-id)))
+                     stale-result
+
+                     (= result timeout-result)
+                     (do
+                       (swap! *search-load-seq inc)
+                       (when first-page?
+                         (swap! *search-seq inc))
+                       (js/console.warn "remote-lite search timeout:" q "offset" offset)
+                       (clear-search-pins!)
+                       (failed-search-page offset))
+
+                     :else result)))))
+            (p/catch
+             (fn [e]
+               (if (or (not (current-search-seq? seq-id))
+                       (not (current-search-load? load-id)))
+                 stale-result
+                 (do
+                   (js/console.warn "remote-lite search failed:" q "offset" offset e)
+                   (clear-search-pins!)
+                   (failed-search-page offset))))))))))
 
 (defn load-search-matches!
-  "Load content-matched markdown files for the latest query before block search.
-   Debounced; stale queries resolve to stale-result. The timeout covers fetch and
-   file loading; a timeout or failure still resolves (pages render normally) and
-   releases search pins. A timed-out query is invalidated so late work cannot
-   re-pin or mutate the next query's protection set."
+  "Compatibility entry used by other callers (e.g. sidebar search): loads the
+   first page of content matches for the latest query."
   [q]
   (when (and (active?) (not (string/blank? q)))
-    (let [repo (state/get-current-repo)
-          q (string/trim q)
-          seq-id (swap! *search-seq inc)]
-      (clear-search-pins!)
-      (-> (p/delay search-debounce-ms)
-          (p/then
-           (fn [_]
-             (if-not (current-search-seq? seq-id)
-               stale-result
-               (p/let [result (js/Promise.race
-                               #js [(search-work repo q seq-id)
-                                    (p/delay search-timeout-ms timeout-result)])]
-                 (cond
-                   (not (current-search-seq? seq-id))
-                   stale-result
-
-                   (= result timeout-result)
-                   (do
-                     (swap! *search-seq inc)
-                     (js/console.warn "remote-lite search timeout:" q)
-                     (clear-search-pins!)
-                     :failed)
-
-                   :else result)))))
-          (p/catch
-           (fn [e]
-             (when (current-search-seq? seq-id)
-               (js/console.warn "remote-lite search failed:" q e)
-               (clear-search-pins!)
-               :failed)))))))
+    (p/let [res (load-search-page! q 0)]
+      (if (map? res)
+        (:status res)
+        res))))

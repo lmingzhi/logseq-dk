@@ -3,6 +3,7 @@
   (:require [frontend.state :as state]
             [frontend.handler.file :as file-handler]
             [frontend.handler.repo-config :as repo-config-handler]
+            [frontend.handler.remote-user-state :as remote-user-state]
             [frontend.db :as db]
             [borkdude.rewrite-edn :as rewrite]))
 
@@ -14,16 +15,20 @@
 (defn- repo-config-set-key-value
   [path k v]
   (when-let [repo (state/get-current-repo)]
-    (when-let [content (db/get-file path)]
-      (repo-config-handler/read-repo-config content)
-      (let [result (parse-repo-config content)
-            ks (if (vector? k) k [k])
-            v (cond->> v
-                       (map? v)
-                       (reduce-kv (fn [a k v] (rewrite/assoc a k v)) (rewrite/parse-string "{}")))
-            new-result (rewrite/assoc-in result ks v)
-            new-content (str new-result)]
-        (file-handler/set-file-content! repo path new-content) nil))))
+    (if (and (= k :favorites) (remote-user-state/enabled?))
+      (do
+        (remote-user-state/set-favorites! v)
+        nil)
+      (when-let [content (db/get-file path)]
+        (repo-config-handler/read-repo-config content)
+        (let [result (parse-repo-config content)
+              ks (if (vector? k) k [k])
+              v (cond->> v
+                         (map? v)
+                         (reduce-kv (fn [a k v] (rewrite/assoc a k v)) (rewrite/parse-string "{}")))
+              new-result (rewrite/assoc-in result ks v)
+              new-content (str new-result)]
+          (file-handler/set-file-content! repo path new-content) nil)))))
 
 (defn set-config!
   [k v]

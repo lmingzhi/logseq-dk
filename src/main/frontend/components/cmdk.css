@@ -4,3 +4,37 @@
     bg-gray-03 border-t border-gray-05;
   }
 }
+
+.cp__cmdk__results {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
+
+html.is-search-modal-open {
+  overscroll-behavior: none;
+}
+
+html.is-search-modal-open body {
+  overscroll-behavior: none;
+}
+
+html.is-search-modal-open #main-content-container {
+  overflow-y: hidden !important;
+  touch-action: none;
+  overscroll-behavior: none;
+}
+
+html.is-search-modal-open .cp__cmdk__modal .cp__cmdk__header,
+html.is-search-modal-open .cp__cmdk__modal .hints {
+  touch-action: none;
+  overscroll-behavior: none;
+}
+
+.ui__modal[label="ls-modal-search"] {
+  .ui__modal-overlay,
+  .ui__modal-panel > .ui__modal-close-wrap {
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+}

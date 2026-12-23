@@ -18,18 +18,40 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const maxBodyBytes = 32 << 20
 
+const (
+	searchCacheTTL      = 30 * time.Second
+	searchCacheMaxItems = 8
+)
+
 type server struct {
-	staticDir  string
-	graphRoot  string
-	graphName  string
-	allowWrite bool
-	indexDir   string
-	appBuild   string
+	staticDir      string
+	graphRoot      string
+	graphName      string
+	allowWrite     bool
+	indexDir       string
+	stateDir       string
+	appBuild       string
+	searchMu       sync.Mutex
+	searchCache    map[string]searchCacheEntry
+	searchCacheSeq uint64
+}
+
+type searchHit struct {
+	path       string
+	score      int
+	contentHit bool
+}
+
+type searchCacheEntry struct {
+	ts   time.Time
+	seq  uint64
+	hits []searchHit
 }
 
 type indexMeta struct {
@@ -424,35 +446,75 @@ func parseSearchLimit(raw string) int {
 	return n
 }
 
-func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
+func parseSearchOffset(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
 	}
-	query := r.URL.Query()
-	q := strings.ToLower(strings.TrimSpace(query.Get("q")))
-	if q == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"paths": []string{}})
-		return
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
 	}
-	contentOnly := query.Get("content_only") == "1"
-	limit := parseSearchLimit(query.Get("limit"))
+	return n
+}
+
+func (s *server) cachedSearchHits(q string) ([]searchHit, bool) {
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
+	if s.searchCache == nil {
+		return nil, false
+	}
+	entry, ok := s.searchCache[q]
+	if !ok {
+		return nil, false
+	}
+	if time.Since(entry.ts) > searchCacheTTL {
+		delete(s.searchCache, q)
+		return nil, false
+	}
+	return entry.hits, true
+}
+
+func (s *server) rememberSearchHits(q string, hits []searchHit) {
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
+	if s.searchCache == nil {
+		s.searchCache = make(map[string]searchCacheEntry)
+	}
+	now := time.Now()
+	for k, e := range s.searchCache {
+		if now.Sub(e.ts) > searchCacheTTL {
+			delete(s.searchCache, k)
+		}
+	}
+	if _, exists := s.searchCache[q]; !exists && len(s.searchCache) >= searchCacheMaxItems {
+		oldestKey := ""
+		var oldestSeq uint64
+		for k, e := range s.searchCache {
+			if oldestKey == "" || e.seq < oldestSeq {
+				oldestKey, oldestSeq = k, e.seq
+			}
+		}
+		if oldestKey != "" {
+			delete(s.searchCache, oldestKey)
+		}
+	}
+	s.searchCacheSeq++
+	s.searchCache[q] = searchCacheEntry{ts: now, seq: s.searchCacheSeq, hits: hits}
+}
+
+func (s *server) searchHitsForQuery(q string) ([]searchHit, error) {
+	if hits, ok := s.cachedSearchHits(q); ok {
+		return hits, nil
+	}
 	entries, err := s.walkFiles()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to list graph")
-		return
+		return nil, err
 	}
-	type hit struct {
-		path  string
-		score int
-	}
-	hits := make([]hit, 0, 32)
+	hits := make([]searchHit, 0, 32)
 	for _, e := range entries {
 		pathHit := strings.Contains(strings.ToLower(e.Path), q)
 		contentHit := strings.Contains(strings.ToLower(e.Content), q)
-		if contentOnly && !contentHit {
-			continue
-		}
 		score := 0
 		if pathHit {
 			score += 2
@@ -461,7 +523,7 @@ func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
 			score++
 		}
 		if score > 0 {
-			hits = append(hits, hit{e.Path, score})
+			hits = append(hits, searchHit{path: e.Path, score: score, contentHit: contentHit})
 		}
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
@@ -470,14 +532,153 @@ func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		return hits[i].path < hits[j].path
 	})
-	if len(hits) > limit {
-		hits = hits[:limit]
+	s.rememberSearchHits(q, hits)
+	return hits, nil
+}
+
+func (s *server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
 	}
-	paths := make([]string, 0, len(hits))
-	for _, h := range hits {
-		paths = append(paths, h.path)
+	query := r.URL.Query()
+	q := strings.ToLower(strings.TrimSpace(query.Get("q")))
+	limit := parseSearchLimit(query.Get("limit"))
+	offset := parseSearchOffset(query.Get("offset"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"paths":    []string{},
+			"total":    0,
+			"offset":   0,
+			"limit":    limit,
+			"has_more": false,
+		})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"paths": paths})
+	contentOnly := query.Get("content_only") == "1"
+	allHits, err := s.searchHitsForQuery(q)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list graph")
+		return
+	}
+	hits := allHits
+	if contentOnly {
+		filtered := make([]searchHit, 0, len(allHits))
+		for _, h := range allHits {
+			if h.contentHit {
+				filtered = append(filtered, h)
+			}
+		}
+		hits = filtered
+	}
+	total := len(hits)
+	paths := make([]string, 0, limit)
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		for _, h := range hits[offset:end] {
+			paths = append(paths, h.path)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"paths":    paths,
+		"total":    total,
+		"offset":   offset,
+		"limit":    limit,
+		"has_more": offset+len(paths) < total,
+	})
+}
+
+const maxUserStateBytes = 64 << 10
+
+type userState struct {
+	Favorites      []string `json:"favorites"`
+	RecentPages    []string `json:"recent_pages"`
+	RecentSearches []string `json:"recent_searches"`
+}
+
+func (s *server) userStatePath() string {
+	return filepath.Join(s.stateDir, "user-state.json")
+}
+
+func normalizeUserState(st userState) userState {
+	if st.Favorites == nil {
+		st.Favorites = []string{}
+	}
+	if st.RecentPages == nil {
+		st.RecentPages = []string{}
+	}
+	if st.RecentSearches == nil {
+		st.RecentSearches = []string{}
+	}
+	return st
+}
+
+func (s *server) handleUserState(w http.ResponseWriter, r *http.Request) {
+	if s.stateDir == "" {
+		writeErr(w, http.StatusNotFound, "user state disabled")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		data, err := os.ReadFile(s.userStatePath())
+		if err != nil {
+			if os.IsNotExist(err) {
+				writeJSON(w, http.StatusOK, normalizeUserState(userState{}))
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "read user state failed")
+			return
+		}
+		var st userState
+		if err := json.Unmarshal(data, &st); err != nil {
+			writeJSON(w, http.StatusOK, normalizeUserState(userState{}))
+			return
+		}
+		writeJSON(w, http.StatusOK, normalizeUserState(st))
+	case http.MethodPost:
+		defer r.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxUserStateBytes+1))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "read body failed")
+			return
+		}
+		if len(body) > maxUserStateBytes {
+			writeErr(w, http.StatusRequestEntityTooLarge, "user state too large")
+			return
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		for k := range raw {
+			if k != "favorites" && k != "recent_pages" && k != "recent_searches" {
+				writeErr(w, http.StatusBadRequest, "unknown field: "+k)
+				return
+			}
+		}
+		var st userState
+		if err := json.Unmarshal(body, &st); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid user state")
+			return
+		}
+		st = normalizeUserState(st)
+		canonical, err := json.Marshal(st)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "encode user state failed")
+			return
+		}
+		if err := s.atomicWrite(s.userStatePath(), canonical); err != nil {
+			writeErr(w, http.StatusInternalServerError, "write user state failed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *server) handleBacklinks(w http.ResponseWriter, r *http.Request) {
@@ -1029,6 +1230,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleOpenDir(w, r)
 	case r.URL.Path == "/api/fs/search-files":
 		s.handleSearchFiles(w, r)
+	case r.URL.Path == "/api/user-state":
+		s.handleUserState(w, r)
 	case r.URL.Path == "/api/fs/backlinks":
 		s.handleBacklinks(w, r)
 	case r.URL.Path == "/api/fs/graph":
@@ -1079,6 +1282,7 @@ func main() {
 		staticDir  = flag.String("static", "/app/static", "static files directory")
 		graphDir   = flag.String("graph", "/graphroot/00-main", "graph data directory")
 		indexDir   = flag.String("index-dir", "", "optional prebuilt index directory")
+		stateDir   = flag.String("state-dir", "", "optional user state directory (outside graph)")
 		allowWrite = flag.Bool("allow-write", false, "allow write endpoints")
 		healthURL  = flag.String("health-check", "", "perform HTTP health check against URL and exit")
 	)
@@ -1110,16 +1314,25 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	absState := ""
+	if strings.TrimSpace(*stateDir) != "" {
+		absState, err = filepath.Abs(*stateDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid state dir:", err)
+			os.Exit(2)
+		}
+	}
 	s := &server{
 		staticDir:  absStatic,
 		graphRoot:  absGraph,
 		graphName:  filepath.Base(absGraph),
 		allowWrite: *allowWrite,
 		indexDir:   absIndex,
+		stateDir:   absState,
 		appBuild:   detectAppBuild(absStatic),
 	}
-	fmt.Fprintf(os.Stderr, "logseq-bridge listen=%s static=%s graph=%s index_dir=%s app_build=%s allow_write=%v\n",
-		*listen, s.staticDir, s.graphRoot, s.indexDir, s.appBuild, s.allowWrite)
+	fmt.Fprintf(os.Stderr, "logseq-bridge listen=%s static=%s graph=%s index_dir=%s state_dir=%s app_build=%s allow_write=%v\n",
+		*listen, s.staticDir, s.graphRoot, s.indexDir, s.stateDir, s.appBuild, s.allowWrite)
 	if err := http.ListenAndServe(*listen, s); err != nil {
 		fmt.Fprintln(os.Stderr, "server error:", err)
 		os.Exit(1)

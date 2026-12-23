@@ -597,6 +597,33 @@
               (state/set-developer-mode! mode)))
           [:div.text-sm.opacity-50 (t :settings-page/developer-mode-desc)]))
 
+(defn- remote-web-full-mode? []
+  (boolean
+   (and (exists? js/window)
+        (string/includes? (str (.-search (.-location js/window))) "full_db=1"))))
+
+(defn- full-mode-target-url [enable?]
+  (let [hash (.-hash js/location)
+        hash (if (string/blank? hash) "" hash)]
+    (if enable?
+      (str "/?full_db=1" hash)
+      (str "/" hash))))
+
+(defn- switch-full-mode! [enable?]
+  (set! (.-href js/location) (full-mode-target-url enable?)))
+
+(rum/defc full-db-mode-row []
+  (let [full? (remote-web-full-mode?)]
+    [:div
+     (toggle "full_db_mode"
+             "完整模式（整库快照）"
+             full?
+             (fn [] (switch-full-mode! (not full?)))
+             [:div.text-sm.opacity-50
+              (if full?
+                "当前为完整模式：已下载整库快照；关闭将返回轻量模式并重载"
+                "当前为轻量模式：按需加载页面，不下载整库快照；开启将下载整库快照并重载")])]))
+
 (rum/defc plugin-enabled-switcher
   [t]
   (let [value (state/lsp-enabled?-or-theme)
@@ -712,6 +739,8 @@
         switch-theme (if dark? "light" "dark")]
     [:div.panel-wrap.is-general
      (version-row t version)
+     (when (and (not (util/electron?)) (not (mobile-util/native-platform?)))
+       (full-db-mode-row))
      (language-row t preferred-language)
      (theme-modes-row t switch-theme system-theme? dark?)
      (when (and (util/electron?) (not util/mac?)) (native-titlebar-row t))

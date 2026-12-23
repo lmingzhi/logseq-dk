@@ -9,6 +9,7 @@
             [frontend.fs :as fs]
             [logseq.common.path :as path]
             [frontend.handler.common.file :as file-common-handler]
+            [frontend.handler.remote-user-state :as remote-user-state]
             [frontend.handler.notification :as notification]
             [frontend.spec :as spec]
             [frontend.state :as state]
@@ -31,7 +32,8 @@
 (defn set-repo-config-state!
   "Sets repo config state using given file content"
   [repo-url content]
-  (let [config (read-repo-config content)]
+  (let [config (read-repo-config content)
+        config (remote-user-state/override-config config)]
     (state/set-config! repo-url config)
     config))
 

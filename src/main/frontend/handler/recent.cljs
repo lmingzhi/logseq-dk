@@ -1,7 +1,8 @@
 (ns frontend.handler.recent
   "Fns related to recent pages feature"
   (:require [frontend.db :as db]
-            [frontend.db.model :as model]))
+            [frontend.db.model :as model]
+            [frontend.handler.remote-user-state :as remote-user-state]))
 
 (defn add-page-to-recent!
   [repo page-name-or-block-uuid click-from-recent?]
@@ -15,7 +16,8 @@
     (when (or (and click-from-recent? (not ((set pages) page-name)))
               (not click-from-recent?))
       (let [new-pages (take 15 (distinct (cons page-name pages)))]
-        (db/set-key-value repo :recent/pages new-pages)))))
+        (db/set-key-value repo :recent/pages new-pages)
+        (remote-user-state/save-recent-pages! new-pages)))))
 
 (defn update-or-add-renamed-page [repo old-page-name new-page-name]
   (let [pages (or (db/get-key-value repo :recent/pages)

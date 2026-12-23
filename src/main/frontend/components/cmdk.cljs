@@ -10,6 +10,7 @@
    [frontend.handler.editor :as editor-handler]
    [frontend.handler.page :as page-handler]
    [frontend.handler.remote-lite :as remote-lite]
+   [frontend.handler.remote-user-state :as remote-user-state]
    [frontend.handler.route :as route-handler]
    [frontend.handler.whiteboard :as whiteboard-handler]
    [frontend.modules.shortcut.core :as shortcut]
@@ -70,6 +71,22 @@
    :files          {:status :success :show :less :items nil}
    :filters        {:status :success :show :less :items nil}})
 
+(def ^:private blocks-scroll-threshold 120)
+
+(def ^:private initial-blocks-page
+  {:query nil
+   :seen #{}
+   :next-offset 0
+   :total nil
+   :has-more? false
+   :loading? false
+   :loading-more? false
+   :failed? false
+   :partial-warning? false
+   :paginated? false
+   :pages-loaded 0
+   :files-loaded 0})
+
 (defn lower-case-str [x]
   (.toLowerCase (str x)))
 
@@ -89,6 +106,7 @@
         input @(::input state)
         filter @(::filter state)
         filter-group (:group filter)
+        full-results? (not (string/blank? input))
         index (volatile! -1)
         visible-items (fn [group]
                         (let [{:keys [items show]} (get results group)]
@@ -96,11 +114,14 @@
                             (or sidebar? (= group filter-group))
                             items
 
+                            full-results?
+                            items
+
                             (= :more show)
                             items
 
                             :else
-                            (take 5 items))))
+                            (take GROUP-LIMIT items))))
         page-exists? (when-not (string/blank? input)
                        (db/entity [:block/name (string/trim input)]))
         include-slash? (or (string/includes? input "/")
@@ -191,6 +212,8 @@
                                            :text (translate t %)
                                            :shortcut (:shortcut %)
                                            :source-command %)))]
+    (when-let [*page (::blocks-page state)]
+      (reset! *page initial-blocks-page))
     (reset! !results (-> default-results (assoc-in [:recents :items] recent-items)
                          (assoc-in [:commands :items] command-items)))))
 
@@ -219,7 +242,7 @@
         !results (::results state)
         repo (state/get-current-repo)]
     (swap! !results assoc-in [group :status] :loading)
-    (p/let [pages (search/page-search @!input)
+    (p/let [pages (search/page-search @!input 1000)
             items (->> pages
                        (remove nil?)
                        (map
@@ -273,50 +296,189 @@
                 new-result)))]))
 
 ;; The blocks search action uses an existing handler
+(defn- blocks->items
+  [repo q current-page blocks]
+  (->>
+   (map (fn [item]
+          (let [id (if (uuid? (:block/uuid item))
+                     (:block/uuid item)
+                     (uuid (:block/uuid item)))
+                block (db/entity [:block/uuid id])
+                snippet (some-> (:block/snippet item)
+                                (highlight-page-content-query q))]
+            (when block
+              (cond->
+               {:icon "block"
+                :icon-theme :gray
+                :text (or snippet (:block/content block))
+                :header (block/breadcrumb {:search? true} repo id {})
+                :current-page? (some-> block :block/page #{current-page})
+                :source-block {:block/uuid (str (:block/uuid block))}}
+                (:block/name block)
+                (assoc :source-page (:block/name block)
+                       :cross-blocks? true))))) blocks)
+   (remove nil?)
+   vec))
+
+(defn- blocks-search-items
+  [repo q current-page]
+  (let [opts {:limit 1000}]
+    (p/let [blocks (search/block-search repo q opts)
+            blocks (remove nil? blocks)
+            blocks (if (empty? blocks)
+                     (search/page-content-search repo q opts)
+                     blocks)]
+      (blocks->items repo q current-page blocks))))
+
+(defn- load-blocks-page!
+  [state q offset]
+  (let [!input (::input state)
+        !results (::results state)
+        *page (::blocks-page state)
+        repo (state/get-current-repo)
+        current-page (page-util/get-current-page-id)
+        first-page? (zero? offset)]
+    (when (and (remote-lite/active?)
+               (not (string/blank? q))
+               (= q (:query @*page)))
+      (when first-page?
+        (swap! !results assoc-in [:blocks :items] [])
+        (swap! !results assoc-in [:current-page :items] []))
+      (swap! !results assoc-in [:blocks :status] :loading)
+      (swap! *page assoc
+             :failed? false
+             :loading? first-page?
+             :loading-more? (not first-page?))
+      (p/let [remote (remote-lite/load-search-page! q offset)]
+        (when (and (= q @!input)
+                   (= q (:query @*page))
+                   (not= remote remote-lite/stale-result))
+          (if (contains? #{:ok :partial} (:status remote))
+            (p/let [items (blocks-search-items repo q current-page)]
+              (when (and (= q @!input)
+                         (= q (:query @*page)))
+                (let [page @*page
+                      base-items (if first-page?
+                                   []
+                                   (vec (or (get-in @!results [:blocks :items]) [])))
+                      base-current-items (if first-page?
+                                           []
+                                           (vec (or (get-in @!results [:current-page :items]) [])))
+                      base-seen (:seen page)
+                      new-items (->> items
+                                     (remove (fn [item]
+                                               (contains? base-seen (get-in item [:source-block :block/uuid]))))
+                                     vec)
+                      new-seen (into base-seen
+                                     (keep #(get-in % [:source-block :block/uuid]) new-items))
+                      other-items (remove :current-page? new-items)
+                      current-items (filter :current-page? new-items)]
+                  (swap! !results update :blocks merge
+                         {:status :success
+                          :items (into base-items other-items)})
+                  (swap! !results update :current-page merge
+                         {:status :success
+                          :items (into base-current-items current-items)})
+                  (swap! *page assoc
+                         :query q
+                         :seen new-seen
+                         :next-offset (:next-offset remote)
+                         :total (:total remote)
+                         :has-more? (boolean (:has-more? remote))
+                         :loading? false
+                         :loading-more? false
+                         :failed? false
+                         :partial-warning? (= :partial (:status remote))
+                         :paginated? true
+                         :pages-loaded (inc (or (:pages-loaded page) 0))
+                         :files-loaded (+ (or (:files-loaded page) 0)
+                                          (count (:paths remote)))))))
+            (do
+              (swap! !results assoc-in [:blocks :status] :success)
+              (swap! *page assoc
+                     :loading? false
+                     :loading-more? false
+                     :failed? true
+                     :partial-warning? false))))))))
+
+(defn- blocks-can-load-more?
+  [state]
+  (let [p @(::blocks-page state)
+        q @(::input state)]
+    (and (remote-lite/active?)
+         (not (string/blank? q))
+         (= q (:query p))
+         (:paginated? p)
+         (:has-more? p)
+         (not (:loading? p))
+         (not (:loading-more? p))
+         (not (:failed? p)))))
+
+(defn- load-more-blocks!
+  [state]
+  (when (blocks-can-load-more? state)
+    (let [p @(::blocks-page state)
+          q @(::input state)]
+      (load-blocks-page! state q (:next-offset p)))))
+
+(defn- retry-blocks!
+  [state]
+  (let [p @(::blocks-page state)
+        q @(::input state)]
+    (when (and (remote-lite/active?)
+               (not (string/blank? q))
+               (= q (:query p))
+               (:failed? p)
+               (not (:loading? p))
+               (not (:loading-more? p)))
+      (load-blocks-page! state q (:next-offset p)))))
+
+(defn- maybe-load-more-blocks!
+  [state scroll-el]
+  (when scroll-el
+    (let [remaining (- (.-scrollHeight scroll-el)
+                       (.-scrollTop scroll-el)
+                       (.-clientHeight scroll-el))
+          filter-group (:group @(::filter state))]
+      (when (and (<= remaining blocks-scroll-threshold)
+                 (or (nil? filter-group)
+                     (contains? #{:blocks :current-page} filter-group)))
+        (load-more-blocks! state)))))
+
+;; The blocks search action uses an existing handler
 (defmethod load-results :blocks [group state]
   (let [!input (::input state)
         !results (::results state)
-        repo (state/get-current-repo)
-        current-page (page-util/get-current-page-id)
-        opts {:limit 100}
         q @!input]
     (when-not (string/blank? q)
-      (swap! !results assoc-in [group :status] :loading)
-      (swap! !results assoc-in [:current-page :status] :loading)
-      (p/let [remote (when (remote-lite/active?)
-                       (remote-lite/load-search-matches! q))]
-        (when (and (not= remote remote-lite/stale-result)
-                   (= q @!input))
-          (p/let [blocks (search/block-search repo q opts)
-                  blocks (remove nil? blocks)
-                  blocks (if (empty? blocks)
-                           (search/page-content-search repo q opts)
-                           blocks)
-                  items (->>
-                         (map (fn [item]
-                                (let [id (if (uuid? (:block/uuid item))
-                                           (:block/uuid item)
-                                           (uuid (:block/uuid item)))
-                                      block (db/entity [:block/uuid id])
-                                      snippet (some-> (:block/snippet item)
-                                                      (highlight-page-content-query q))]
-                                  (when block
-                                    (cond->
-                                     {:icon "block"
-                                      :icon-theme :gray
-                                      :text (or snippet (:block/content block))
-                                      :header (block/breadcrumb {:search? true} repo id {})
-                                      :current-page? (some-> block :block/page #{current-page})
-                                      :source-block {:block/uuid (str (:block/uuid block))}}
-                                      (:block/name block)
-                                      (assoc :source-page (:block/name block)
-                                             :cross-blocks? true))))) blocks)
-                         (remove nil?))
+      (if (remote-lite/active?)
+        (let [page (or @(::blocks-page state) initial-blocks-page)]
+          (when (not= q (:query page))
+            (reset! (::blocks-page state)
+                    (assoc initial-blocks-page
+                           :query q
+                           :loading? true
+                           :paginated? true))
+            (swap! !results assoc-in [group :items] [])
+            (swap! !results assoc-in [group :status] :loading)
+            (swap! !results assoc-in [:current-page :items] [])
+            (swap! !results assoc-in [:current-page :status] :loading)
+            (load-blocks-page! state q 0)))
+        (let [repo (state/get-current-repo)
+              current-page (page-util/get-current-page-id)]
+          (swap! !results assoc-in [group :status] :loading)
+          (swap! !results assoc-in [:current-page :status] :loading)
+          (p/let [items (blocks-search-items repo q current-page)
                   items-on-other-pages (remove :current-page? items)
                   items-on-current-page (filter :current-page? items)]
             (when (= q @!input)
-              (swap! !results update group         merge {:status :success :items items-on-other-pages})
-              (swap! !results update :current-page merge {:status :success :items items-on-current-page}))))))))
+              (swap! !results update group merge {:status :success :items items-on-other-pages})
+              (swap! !results update :current-page merge {:status :success :items items-on-current-page})
+              (reset! (::blocks-page state)
+                      (assoc initial-blocks-page
+                             :query q
+                             :total (count items)
+                             :paginated? false)))))))))
 
 (defmethod load-results :files [group state]
   (let [!input (::input state)
@@ -540,6 +702,8 @@
       (load-results group state))))
 
 (defmethod handle-action :default [_ state event]
+  (when-let [q (some-> @(::input state) string/trim not-empty)]
+    (remote-user-state/add-recent-search! q))
   (when-let [action (state->action state)]
     (handle-action action state event)))
 
@@ -572,7 +736,9 @@
         highlighted-item (or @(::highlighted-item state) first-item)
         highlighted-group @(::highlighted-group state)
         *mouse-active? (::mouse-active? state')
+        input @(::input state)
         filter @(::filter state)
+        blocks-page (when (= group :blocks) @(::blocks-page state))
         can-show-less? (< GROUP-LIMIT (count visible-items))
         can-show-more? (< (count visible-items) (count items))
         show-less #(swap! (::results state) assoc-in [group :show] :less)
@@ -600,6 +766,7 @@
        (when (and (= group highlighted-group)
                   (or can-show-more? can-show-less?)
                   (empty? filter)
+                  (string/blank? input)
                   (not sidebar?))
          [:a.text-link.select-node.opacity-50.hover:opacity-90
           {:on-click (if (= show :more) show-less show-more)}
@@ -639,19 +806,51 @@
                                       ;;                     (reset! (::highlighted-item state) (assoc item :mouse-enter-triggered-highlight true))))
                                            :on-highlight (fn [ref]
                                                            (reset! (::highlighted-group state) group)
-                                                           (when (and ref (.-current ref)
+                                                           (when (and @(::scroll-highlight? state)
+                                                                      ref (.-current ref)
                                                                       (not (:mouse-enter-triggered-highlight @(::highlighted-item state))))
+                                                             (reset! (::scroll-highlight? state) false)
                                                              (scroll-into-view-when-invisible state (.-current ref)))))
                                     nil)]
            (if (= group :blocks)
              (ui/lazy-visible (fn [] item) {:trigger-once? true})
-             item)))]]]))
+             item)))]
+       (when (and (= group :blocks) blocks-page (:paginated? blocks-page))
+         [:div {:class "cp__cmdk__pagination px-3 py-2 text-xs text-gray-11 flex flex-col gap-1"
+                :data-ls-blocks-footer "true"}
+          (cond
+            (:loading? blocks-page)
+            [:span "正在加载…"]
+
+            (:loading-more? blocks-page)
+            [:span "正在加载下一页…"]
+
+            (:failed? blocks-page)
+            [:a.text-link.select-node
+             {:on-click (fn [e]
+                          (util/stop e)
+                          (retry-blocks! state))}
+             "加载失败，点击重试"]
+
+            (:has-more? blocks-page)
+            [:a.text-link.select-node
+             {:on-click (fn [e]
+                          (util/stop e)
+                          (load-more-blocks! state))}
+             "加载更多"]
+
+            :else
+            [:span (str "已全部加载（共 " (count (or items [])) " 条）")])
+          (when (:partial-warning? blocks-page)
+            [:div.text-orange-500 "本页部分文件加载失败（已继续加载后续页）"])])]]))
 
 (defn move-highlight [state n]
   (let [items (mapcat last (state->results-ordered state (:search/mode @state/state)))
         highlighted-item (some-> state ::highlighted-item deref (dissoc :mouse-enter-triggered-highlight))
         current-item-index (some->> highlighted-item (.indexOf items))
         next-item-index (some-> (or current-item-index 0) (+ n) (mod (count items)))]
+    (when-let [*flag (::scroll-highlight? state)]
+      (reset! *flag true))
     (if-let [next-highlighted-item (nth items next-item-index nil)]
       (reset! (::highlighted-item state) next-highlighted-item)
       (reset! (::highlighted-item state) nil))))
@@ -714,12 +913,21 @@
                                       (handle-action :default state e)
                                       (util/stop-propagation e))
       esc? (let [filter @(::filter state)]
-             (when-not (string/blank? input)
-               (util/stop e)
-               (handle-input-change state nil ""))
-             (when (and filter (string/blank? input))
-               (util/stop e)
-               (reset! (::filter state) nil)))
+             (cond
+               (not (string/blank? input))
+               (do
+                 (util/stop e)
+                 (handle-input-change state nil ""))
+
+               filter
+               (do
+                 (util/stop e)
+                 (reset! (::filter state) nil))
+
+               :else
+               (do
+                 (util/stop e)
+                 (state/close-modal!))))
       (and meta? (= keyname "c")) (do
                                     (copy-block-ref state)
                                     (util/stop-propagation e))
@@ -755,7 +963,7 @@
                          (reset! (::highlighted-item state) nil)))
                      [all-items])
     (rum/use-effect! (fn [] (load-results :default state)) [])
-    [:div {:class "bg-gray-02 border-b border-1 border-gray-07"}
+    [:div {:class "cp__cmdk__header bg-gray-02 border-b border-1 border-gray-07"}
      [:input#search
       {:class "text-xl bg-transparent border-none w-full outline-none px-3 py-3"
        :auto-focus true
@@ -926,7 +1134,9 @@
   (rum/local false ::meta?)
   (rum/local nil ::highlighted-group)
   (rum/local nil ::highlighted-item)
+  (rum/local false ::scroll-highlight?)
   (rum/local default-results ::results)
+  (rum/local initial-blocks-page ::blocks-page)
   (rum/local nil ::load-results-throttled)
   (rum/local nil ::scroll-container-ref)
   (rum/local nil ::input-ref)
@@ -938,15 +1148,22 @@
         group-filter (:group (rum/react (::filter state)))
         results-ordered (state->results-ordered state search-mode)
         all-items (mapcat last results-ordered)
-        first-item (first all-items)]
+        first-item (first all-items)
+        blocks-page @(::blocks-page state)
+        blocks-visible? (and (not (string/blank? (rum/react *input)))
+                             (or (:loading? blocks-page)
+                                 (:failed? blocks-page)
+                                 (:partial-warning? blocks-page)))]
     [:div.cp__cmdk {:ref #(when-not @(::ref state) (reset! (::ref state) %))
                     :class (cond-> "w-full h-full relative flex flex-col justify-start"
                              (not sidebar?) (str " rounded-lg"))}
      (input-row state all-items opts)
-     [:div {:class (cond-> "w-full flex-1 overflow-y-auto min-h-[65dvh] max-h-[65dvh]"
+     [:div {:class (cond-> "cp__cmdk__results w-full flex-1 overflow-y-auto min-h-[65dvh] max-h-[65dvh]"
                      (not sidebar?) (str " pb-14"))
             :ref #(let [*ref (::scroll-container-ref state)]
                     (when-not @*ref (reset! *ref %)))
+            :on-scroll (fn [e]
+                         (maybe-load-more-blocks! state (.-currentTarget e)))
             :style {:background "var(--lx-gray-02)"
                     :scroll-padding-block 32}}
 
@@ -956,7 +1173,8 @@
 
       (let [items (filter
                    (fn [[_group-name group-key group-count _group-items]]
-                     (and (not= 0 group-count)
+                     (and (or (not= 0 group-count)
+                              (and (= group-key :blocks) blocks-visible?))
                           (if-not group-filter true
                                   (or (= group-filter group-key)
                                       (and (= group-filter :blocks)
@@ -974,8 +1192,26 @@
      (when-not sidebar? (hints state))]))
 
 (rum/defc cmdk-modal [props]
-  [:div {:class "cp__cmdk__modal rounded-lg w-[90dvw] max-w-4xl relative"}
-   (cmdk props)])
+  (let [*saved-scroll-top (atom nil)]
+    (rum/use-effect!
+     (fn []
+       (let [on-esc (fn [e]
+                      (when (= "Escape" (.-key e))
+                        (state/close-modal!)))]
+         (when-let [el (js/document.querySelector "#main-content-container")]
+           (reset! *saved-scroll-top (.-scrollTop el)))
+         (.add (.-classList js/document.documentElement) "is-search-modal-open")
+         (.addEventListener js/window "keydown" on-esc)
+         (fn []
+           (.removeEventListener js/window "keydown" on-esc)
+           (.remove (.-classList js/document.documentElement) "is-search-modal-open")
+           (when-let [el (js/document.querySelector "#main-content-container")]
+             (let [saved @*saved-scroll-top]
+               (when (and (number? saved) (not= (.-scrollTop el) saved))
+                 (set! (.-scrollTop el) saved)))))))
+     [])
+    [:div {:class "cp__cmdk__modal rounded-lg w-[90dvw] max-w-4xl relative"}
+     (cmdk props)]))
 
 (rum/defc cmdk-block [props]
   [:div {:class "cp__cmdk__block rounded-md"}

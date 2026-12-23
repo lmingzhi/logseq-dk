@@ -27,6 +27,7 @@
             [frontend.handler.plugin-config :as plugin-config-handler]
             [frontend.handler.repo :as repo-handler]
             [frontend.handler.remote-lite :as remote-lite]
+            [frontend.handler.remote-user-state :as remote-user-state]
             [frontend.handler.web.nfs :as web-nfs]
             [frontend.handler.repo-config :as repo-config-handler]
             [frontend.handler.ui :as ui-handler]
@@ -396,6 +397,8 @@
                        (p/catch (fn [e]
                                   (js/console.error "Restore graph failed:" e)
                                   (state/set-db-restoring! false))))
+                 _ (when (remote-web-graph?)
+                     (remote-user-state/init! "logseq_local_graph"))
                  _ (when (remote-web-graph?)
                      (p/let [version (fetch-remote-json "/api/version")
                              remote-rev (:graph_rev version)
