@@ -446,32 +446,33 @@
     (when (seq paths)
       (swap! *index update :search-pinned
              (fn [pinned] (into (or pinned #{}) paths))))
-    (let [work (p/all (map #(load-path! repo %) paths))]
-      (p/let [res (js/Promise.race
-                   #js [work
-                        (p/delay search-timeout-ms timeout-result)])]
-        (cond
-          (not (current-search-seq? seq-id))
-          stale-result
+    (p/let [res (p/all (map #(load-path! repo %) paths))]
+      (cond
+        (not (current-search-seq? seq-id))
+        stale-result
 
-          (= res timeout-result)
-          (do
-            (js/console.warn "remote-lite search timeout:" q)
-            (clear-search-pins!)
-            :failed)
+        (some false? res)
+        (do
+          (js/console.warn "remote-lite search load incomplete:" q)
+          (clear-search-pins!)
+          :failed)
 
-          (some false? res)
-          (do
-            (js/console.warn "remote-lite search load incomplete:" q)
-            (clear-search-pins!)
-            :failed)
+        :else :ok))))
 
-          :else :ok)))))
+(defn- search-work
+  [repo q seq-id]
+  (p/let [paths (search-paths-for-query q seq-id)]
+    (if (or (= paths stale-result)
+            (not (current-search-seq? seq-id)))
+      stale-result
+      (load-search-paths repo q seq-id paths))))
 
 (defn load-search-matches!
   "Load content-matched markdown files for the latest query before block search.
-   Debounced; stale queries resolve to stale-result. A timeout or load failure
-   still resolves (so callers can render page results) and releases search pins."
+   Debounced; stale queries resolve to stale-result. The timeout covers fetch and
+   file loading; a timeout or failure still resolves (pages render normally) and
+   releases search pins. A timed-out query is invalidated so late work cannot
+   re-pin or mutate the next query's protection set."
   [q]
   (when (and (active?) (not (string/blank? q)))
     (let [repo (state/get-current-repo)
@@ -483,11 +484,21 @@
            (fn [_]
              (if-not (current-search-seq? seq-id)
                stale-result
-               (p/let [paths (search-paths-for-query q seq-id)]
-                 (if (or (= paths stale-result)
-                         (not (current-search-seq? seq-id)))
+               (p/let [result (js/Promise.race
+                               #js [(search-work repo q seq-id)
+                                    (p/delay search-timeout-ms timeout-result)])]
+                 (cond
+                   (not (current-search-seq? seq-id))
                    stale-result
-                   (load-search-paths repo q seq-id paths))))))
+
+                   (= result timeout-result)
+                   (do
+                     (swap! *search-seq inc)
+                     (js/console.warn "remote-lite search timeout:" q)
+                     (clear-search-pins!)
+                     :failed)
+
+                   :else result)))))
           (p/catch
            (fn [e]
              (when (current-search-seq? seq-id)
