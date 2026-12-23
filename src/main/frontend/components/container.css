@@ -593,6 +593,10 @@
   position: relative;
   user-select: none;
 
+  .resizer[data-expanded="false"] {
+    display: none;
+  }
+
   .resizer {
     @apply absolute top-0 bottom-0;
 
