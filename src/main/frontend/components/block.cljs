@@ -530,6 +530,15 @@
              (state/get-left-sidebar-open?))
     (ui-handler/close-left-sidebar!)))
 
+(defonce ^:private *last-page-ref-open-at (atom 0))
+
+(defn- open-page-ref-once!
+  [e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?]
+  (let [now (js/Date.now)]
+    (when (> (- now @*last-page-ref-open-at) 250)
+      (reset! *last-page-ref-open-at now)
+      (open-page-ref e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?))))
+
 (rum/defc page-inner
   "The inner div of page reference component
 
@@ -561,8 +570,15 @@
                                                          (date/journal-title->custom-format page-name))
                                                     redirect-page-name)
                              redirect-page-name (string/lower-case redirect-page-name)]
-                         (open-page-ref e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?))
+                         (open-page-ref-once! e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?))
                        (set-mouse-down! false)))
+      :on-click (fn [e]
+                  (when-not (util/right-click? e)
+                    (let [redirect-page-name (or (and (nil? page-entity)
+                                                      (date/journal-title->custom-format page-name))
+                                                 redirect-page-name)
+                          redirect-page-name (string/lower-case redirect-page-name)]
+                      (open-page-ref-once! e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?))))
       :on-key-up (fn [e] (when (and e (= (.-key e) "Enter"))
                            (open-page-ref e page-name redirect-page-name page-name-in-block contents-page? whiteboard-page?)))}
 

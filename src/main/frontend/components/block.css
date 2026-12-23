@@ -302,6 +302,7 @@
 }
 
 .page-ref {
+  cursor: pointer;
   color: var(--lx-accent-11, var(--ls-link-text-color, hsl(var(--primary)/.8)));
 
   &:hover {

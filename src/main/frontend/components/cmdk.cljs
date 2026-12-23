@@ -1197,13 +1197,42 @@
      (fn []
        (let [on-esc (fn [e]
                       (when (= "Escape" (.-key e))
-                        (state/close-modal!)))]
+                        (state/close-modal!)))
+             *last-touch-y (volatile! nil)
+             ^js on-touch-start (fn [e]
+                                  (when-let [t (and (.-touches e) (> (.-length (.-touches e)) 0)
+                                                    (aget (.-touches e) 0))]
+                                    (vreset! *last-touch-y (.-clientY t))))
+             ^js on-touch-move (fn [e]
+                                 (let [target (.-target e)
+                                       ^js list (when (and target (.-closest target))
+                                                  (.closest target ".cp__cmdk__results"))
+                                       y (when (and (.-touches e) (> (.-length (.-touches e)) 0))
+                                           (.-clientY (aget (.-touches e) 0)))
+                                       prev @*last-touch-y
+                                       dy (if (and y prev) (- y prev) 0)
+                                       allow-list? (if list
+                                                     (let [top (.-scrollTop list)
+                                                           at-top? (<= top 0)
+                                                           at-bottom? (>= (+ top (.-clientHeight list))
+                                                                          (- (.-scrollHeight list) 1))]
+                                                       (not (or (and at-top? (> dy 0))
+                                                                (and at-bottom? (< dy 0)))))
+                                                     false)]
+                                   (when y (vreset! *last-touch-y y))
+                                   (when-not allow-list?
+                                     (when (.-cancelable e)
+                                       (.preventDefault e)))))]
          (when-let [el (js/document.querySelector "#main-content-container")]
            (reset! *saved-scroll-top (.-scrollTop el)))
          (.add (.-classList js/document.documentElement) "is-search-modal-open")
          (.addEventListener js/window "keydown" on-esc)
+         (.addEventListener js/document "touchstart" on-touch-start #js {:passive true :capture true})
+         (.addEventListener js/document "touchmove" on-touch-move #js {:passive false :capture true})
          (fn []
            (.removeEventListener js/window "keydown" on-esc)
+           (.removeEventListener js/document "touchstart" on-touch-start #js {:capture true})
+           (.removeEventListener js/document "touchmove" on-touch-move #js {:capture true})
            (.remove (.-classList js/document.documentElement) "is-search-modal-open")
            (when-let [el (js/document.querySelector "#main-content-container")]
              (let [saved @*saved-scroll-top]

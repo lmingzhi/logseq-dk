@@ -11,17 +11,15 @@
   touch-action: pan-y;
 }
 
-html.is-search-modal-open {
-  overscroll-behavior: none;
-}
-
+html.is-search-modal-open,
 html.is-search-modal-open body {
+  overflow: hidden !important;
   overscroll-behavior: none;
 }
 
+html.is-search-modal-open #main-content,
 html.is-search-modal-open #main-content-container {
-  overflow-y: hidden !important;
-  touch-action: none;
+  overflow: hidden !important;
   overscroll-behavior: none;
 }
 
