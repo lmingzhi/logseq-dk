@@ -1199,20 +1199,38 @@
                       (when (= "Escape" (.-key e))
                         (state/close-modal!)))
              *last-touch-y (volatile! nil)
+             *touch-in-list? (volatile! false)
+             *touch-in-search? (volatile! false)
+             hit-el (fn [^js e]
+                      (let [raw (.-target e)
+                            el (cond
+                                 (nil? raw) nil
+                                 (.-closest raw) raw
+                                 (.-parentElement raw) (.-parentElement raw)
+                                 :else nil)
+                            touches (.-touches e)
+                            t (when (and touches (> (.-length touches) 0)) (aget touches 0))]
+                        (or (when (and el (.-closest el) (.closest el ".cp__cmdk__results"))
+                              el)
+                            (when (and el (.-closest el) (.closest el ".cp__cmdk__modal"))
+                              el)
+                            (when t (js/document.elementFromPoint (.-clientX t) (.-clientY t)))
+                            el)))
              ^js on-touch-start (fn [e]
-                                  (when-let [t (and (.-touches e) (> (.-length (.-touches e)) 0)
-                                                    (aget (.-touches e) 0))]
-                                    (vreset! *last-touch-y (.-clientY t))))
+                                  (let [touches (.-touches e)
+                                        t (when (and touches (> (.-length touches) 0)) (aget touches 0))
+                                        ^js hit (hit-el e)]
+                                    (when t (vreset! *last-touch-y (.-clientY t)))
+                                    (vreset! *touch-in-list? (boolean (and hit (.-closest hit) (.closest hit ".cp__cmdk__results"))))
+                                    (vreset! *touch-in-search? (boolean (and hit (.-closest hit) (.closest hit ".cp__cmdk__modal"))))))
              ^js on-touch-move (fn [e]
-                                 (let [target (.-target e)
-                                       has-closest? (and target (.-closest target))
-                                       ^js list (js/document.querySelector ".cp__cmdk__results")
-                                       in-list? (and list has-closest? (.closest target ".cp__cmdk__results"))
-                                       in-search? (and has-closest? (.closest target ".cp__cmdk__modal"))
-                                       y (when (and (.-touches e) (> (.-length (.-touches e)) 0))
-                                           (.-clientY (aget (.-touches e) 0)))
+                                 (let [touches (.-touches e)
+                                       y (when (and touches (> (.-length touches) 0)) (.-clientY (aget touches 0)))
                                        prev @*last-touch-y
-                                       dy (if (and y prev) (- y prev) 0)]
+                                       dy (if (and y prev) (- y prev) 0)
+                                       in-list? @*touch-in-list?
+                                       in-search? @*touch-in-search?
+                                       ^js list (js/document.querySelector ".cp__cmdk__results")]
                                    (when y (vreset! *last-touch-y y))
                                    (cond
                                      in-list?

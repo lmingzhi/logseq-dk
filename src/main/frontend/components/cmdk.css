@@ -6,7 +6,8 @@
 }
 
 .cp__cmdk__results {
-  overflow-y: auto;
+  overflow-y: auto !important;
+  min-height: 0;
   max-height: 65vh;
   max-height: 65dvh;
   overscroll-behavior: contain;
